@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
   g_setenv("XDG_DATA_DIRS", (root / "data-system").c_str(), TRUE);
   g_setenv("XDG_CURRENT_DESKTOP", "MidnightWorkspace", TRUE);
   g_unsetenv("TERMINAL");
+  g_setenv("PATH", "/usr/bin:/bin", TRUE);
   std::ofstream(data / "applications/xterm.desktop")
     << "[Desktop Entry]\nType=Application\nName=XTerm\nExec=/usr/bin/true\n"
        "Categories=System;TerminalEmulator;\n";
@@ -33,6 +34,9 @@ int main(int argc, char** argv) {
     << "[Desktop Entry]\nType=Application\nName=Test Terminal\nExec=/usr/bin/true\n"
        "Categories=System;TerminalEmulator;\nNoDisplay=true\n";
   const std::string scenario(argv[1]);
+  if (scenario != "fallback")
+    std::ofstream(data / "applications/org.midnightbsd.mterm.desktop")
+      << "[Desktop Entry]\nType=Application\nName=Midnight Terminal\nExec=/usr/bin/true\n";
   const char* expected = "xterm.desktop";
   if (scenario == "default") {
     std::ofstream(config / "midnightworkspace-xdg-terminals.list")
@@ -41,6 +45,8 @@ int main(int argc, char** argv) {
   } else if (scenario == "env") {
     g_setenv("TERMINAL", "/usr/bin/true", TRUE);
     expected = "/usr/bin/true";
+  } else if (scenario == "mterm") {
+    expected = "org.midnightbsd.mterm.desktop";
   } else if (scenario != "fallback") {
     fs::remove_all(root);
     return 2;

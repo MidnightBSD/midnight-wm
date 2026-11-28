@@ -75,13 +75,16 @@ GAppInfo* preferred_terminal() {
   if (auto* app = configured_terminal()) return app;
   if (const char* command = g_getenv("TERMINAL"); command && *command)
     if (auto* app = command_app(command, "Terminal")) return app;
+  if (auto* app = g_desktop_app_info_new("org.midnightbsd.mterm.desktop")) return G_APP_INFO(app);
+  if (auto* app = command_app("mterm", "Midnight Terminal")) return app;
   if (auto* xterm = g_desktop_app_info_new("xterm.desktop")) return G_APP_INFO(xterm);
   return command_app("xterm", "XTerm");
 }
 
 std::expected<void, std::string> launch_terminal(StartupNotification* startup) {
   auto* app = preferred_terminal();
-  if (!app) return std::unexpected("No terminal is configured and xterm is not installed (x11/xterm)");
+  if (!app)
+    return std::unexpected("No terminal is available. Install Midnight Terminal (x11/mterm) or xterm (x11/xterm).");
   GError* error = nullptr;
   const bool launched = startup ? startup->launch(app, nullptr, &error) :
     g_app_info_launch(app, nullptr, nullptr, &error);

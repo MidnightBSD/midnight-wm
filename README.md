@@ -196,8 +196,8 @@ back to `xscreensaver` otherwise, unless **Start screen saver at login** is
 disabled in Settings → **Session** (`start_xscreensaver` in the INI file). It
 leaves an existing daemon running. The choice takes effect at the next login. If no
 daemon is available, the desktop shows a notice. The terminal button opens the terminal
-selected by an `xdg-terminals.list` preference, or `$TERMINAL` if set. It opens
-xterm when neither is configured.
+selected by an `xdg-terminals.list` preference, or `$TERMINAL` if set. The
+default is Midnight Terminal (`x11/mterm`), with xterm as a fallback.
 The browser button opens the configured XDG default web browser. If no browser
 default is configured, it opens MidnightBSD's Raphael browser (`www/raphael`).
 If Raphael is unavailable, the desktop shows a notice. When windows exceed the
