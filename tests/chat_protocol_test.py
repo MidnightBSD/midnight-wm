@@ -94,7 +94,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(1)
         answer = 'Robin enjoys walking by the sea.' if 'Summarize' in body['messages'][0]['content'] else 'Hello Robin.'
         payload = {
-            'choices': [{'message': {'role': 'assistant', 'content': answer}}],
+            'choices': [{'message': {'role': 'assistant', 'content': answer, 'tool_calls': None}}],
             'usage': {'prompt_tokens': 120, 'completion_tokens': 30, 'total_tokens': 150},
         }
         if body['model'] == 'fixture-timings':

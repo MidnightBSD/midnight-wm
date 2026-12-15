@@ -417,12 +417,39 @@ struct Chat {
     auto* name = entry("Server _name", initial_name, 0);
     gtk_entry_set_max_length(GTK_ENTRY(name), 64);
     accessible(name, "Server name");
-    auto* url = entry("Base _URL", initial.url, 1);
-    auto* port = entry("_Port (0 = URL default)", std::to_string(initial.port), 2);
+    auto* provider_combo = gtk_combo_box_text_new();
+    for (const auto& preset : provider_presets())
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(provider_combo), preset.id, preset.label);
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(provider_combo), initial.provider.c_str());
+    accessible(provider_combo, "Provider");
+    auto* provider_label = gtk_label_new_with_mnemonic("Pr_ovider");
+    gtk_label_set_mnemonic_widget(GTK_LABEL(provider_label), provider_combo);
+    gtk_widget_set_halign(provider_label, GTK_ALIGN_START);
+    gtk_grid_attach(GTK_GRID(grid), provider_label, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), provider_combo, 1, 1, 1, 1);
+    auto* url = entry("Base _URL", initial.url, 2);
+    auto* port = entry("_Port (0 = URL default)", std::to_string(initial.port), 3);
     auto* auth = gtk_check_button_new_with_mnemonic("Use _bearer token authentication");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(auth), initial.authenticate);
-    gtk_grid_attach(GTK_GRID(grid), auth, 0, 3, 2, 1);
-    auto* token = entry("_Token", initial.token, 4); gtk_entry_set_visibility(GTK_ENTRY(token), FALSE);
+    gtk_grid_attach(GTK_GRID(grid), auth, 0, 4, 2, 1);
+    struct PresetWidgets { GtkWidget *url, *port, *auth; };
+    PresetWidgets preset_widgets{url, port, auth};
+    g_signal_connect(provider_combo, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer raw) {
+      const char* id = gtk_combo_box_get_active_id(combo);
+      if (!id) return;
+      const auto* preset = find_provider_preset(id);
+      if (!preset) return;
+      auto* w = static_cast<PresetWidgets*>(raw);
+      if (std::string_view(preset->id) == "custom") {
+        gtk_entry_set_text(GTK_ENTRY(w->url), "");
+        gtk_entry_set_text(GTK_ENTRY(w->port), "");
+        return;
+      }
+      gtk_entry_set_text(GTK_ENTRY(w->url), preset->url);
+      gtk_entry_set_text(GTK_ENTRY(w->port), std::to_string(preset->port).c_str());
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w->auth), preset->authenticate);
+    }), &preset_widgets);
+    auto* token = entry("_Token", initial.token, 5); gtk_entry_set_visibility(GTK_ENTRY(token), FALSE);
     auto* tls_ca = gtk_entry_new();
     gtk_entry_set_text(GTK_ENTRY(tls_ca), initial.tls_ca_file.c_str());
     gtk_entry_set_width_chars(GTK_ENTRY(tls_ca), 28);
@@ -436,8 +463,8 @@ struct Chat {
     auto* tls_ca_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_box_pack_start(GTK_BOX(tls_ca_box), tls_ca, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(tls_ca_box), tls_ca_browse, FALSE, FALSE, 0);
-    gtk_grid_attach(GTK_GRID(grid), tls_ca_label, 0, 5, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid), tls_ca_box, 1, 5, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), tls_ca_label, 0, 6, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), tls_ca_box, 1, 6, 1, 1);
     struct BrowseTlsData { GtkWidget* parent; GtkWidget* entry; };
     BrowseTlsData browse_tls_data{dialog, tls_ca};
     g_signal_connect(tls_ca_browse, "clicked", G_CALLBACK(+[](GtkButton*, gpointer raw) {
@@ -466,14 +493,14 @@ struct Chat {
     }), &browse_tls_data);
     auto* ignore_tls = gtk_check_button_new_with_mnemonic("_Ignore TLS certificate errors (insecure)");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ignore_tls), initial.ignore_tls_errors);
-    gtk_grid_attach(GTK_GRID(grid), ignore_tls, 0, 6, 2, 1);
-    auto* context = entry("_Context tokens", std::to_string(initial.context), 7);
-    auto* reply = entry("Maximum _reply tokens", std::to_string(initial.reply), 8);
-    auto* timeout = entry("Request _deadline (seconds)", std::to_string(initial.request_timeout), 9);
+    gtk_grid_attach(GTK_GRID(grid), ignore_tls, 0, 7, 2, 1);
+    auto* context = entry("_Context tokens", std::to_string(initial.context), 8);
+    auto* reply = entry("Maximum _reply tokens", std::to_string(initial.reply), 9);
+    auto* timeout = entry("Request _deadline (seconds)", std::to_string(initial.request_timeout), 10);
     accessible(timeout, "Request timeout (seconds)");
-    auto* note = gtk_label_new("Ollama: http://localhost/v1, port 11434\nllama.cpp: http://localhost/v1, port 8080\nLiteLLM: https://localhost/v1, port 4000 (with bearer token)\nContext is a fallback and cap; reported smaller limits apply automatically.\nOlder turns compact before the budget is full. Estimates are conservative.\nTokens are saved in a private file; HTTP sends them without encryption.");
+    auto* note = gtk_label_new("Context is a fallback and cap; reported smaller limits apply automatically.\nOlder turns compact before the budget is full. Estimates are conservative.\nTokens are saved in a private file; HTTP sends them without encryption.");
     gtk_label_set_line_wrap(GTK_LABEL(note), TRUE); gtk_label_set_max_width_chars(GTK_LABEL(note), 58);
-    gtk_grid_attach(GTK_GRID(grid), note, 0, 10, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), note, 0, 11, 2, 1);
     auto* tools = gtk_grid_new(); gtk_grid_set_row_spacing(GTK_GRID(tools), 10); gtk_grid_set_column_spacing(GTK_GRID(tools), 12);
     gtk_container_set_border_width(GTK_CONTAINER(tools), 16);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), tools, gtk_label_new("Tools"));
@@ -530,6 +557,7 @@ struct Chat {
           return result;
         };
         Settings next = initial;
+        if (const char* pid = gtk_combo_box_get_active_id(GTK_COMBO_BOX(provider_combo))) next.provider = pid;
         next.url = gtk_entry_get_text(GTK_ENTRY(url)); next.port = integer(port);
         next.token = gtk_entry_get_text(GTK_ENTRY(token)); next.authenticate = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(auth));
         next.tls_ca_file = gtk_entry_get_text(GTK_ENTRY(tls_ca));
