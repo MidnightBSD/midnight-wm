@@ -111,6 +111,7 @@ try:
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         https_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
         https_server.socket = ctx.wrap_socket(https_server.socket, server_side=True)
         https_thread = threading.Thread(target=https_server.serve_forever, daemon=True)
