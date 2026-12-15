@@ -268,7 +268,7 @@ Message request(const Settings& s, const std::vector<Message>& messages, int tok
     if (answer.text.empty()) answer.text = "The model did not provide a final answer after reaching the tool limit. The collected tool results are shown above; no additional tools were run.";
     return answer;
   }
-  if (json_object_has_member(message, "tool_calls")) {
+  if (json_object_has_member(message, "tool_calls") && !JSON_NODE_HOLDS_NULL(member(message, "tool_calls"))) {
     auto* calls = array(member(message, "tool_calls"));
     if (json_array_get_length(calls) > 4) fail("Model requested more than four tools at once.");
     if (json_array_get_length(calls) && (!allow_tools || !tools_enabled(s))) fail("Model requested tools when tools are disabled.");
