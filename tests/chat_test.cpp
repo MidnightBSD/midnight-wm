@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
     auto second = new_server_profile("Second server");
     require(!second.settings.authenticate && second.settings.token.empty() && !second.settings.system_information,
         "New server inherited credentials or tool permissions");
+    second.settings.provider = "litellm";
     second.settings.url = "https://localhost/other/v1"; second.settings.port = 4000;
     second.settings.model = "second-model"; second.settings.authenticate = true; second.settings.token = "second-secret";
     second.settings.tls_ca_file = "/etc/ssl/litellm-ca.pem"; second.settings.ignore_tls_errors = true;
@@ -180,13 +181,31 @@ int main(int argc, char** argv) {
     const auto reloaded_profiles = load_server_profiles(profile_path);
     require(reloaded_profiles.selected == second.id && reloaded_profiles.servers.size() == 2 &&
         reloaded_profiles.servers[0].settings.token == "legacy-secret" &&
+        reloaded_profiles.servers[0].settings.provider == "ollama" &&
         reloaded_profiles.servers[0].settings.tls_ca_file.empty() && !reloaded_profiles.servers[0].settings.ignore_tls_errors &&
+        reloaded_profiles.servers[1].settings.provider == "litellm" &&
         reloaded_profiles.servers[1].settings.token == "second-secret" &&
         reloaded_profiles.servers[1].settings.port == 4000 && reloaded_profiles.servers[1].settings.model == "second-model" &&
         reloaded_profiles.servers[1].settings.tls_ca_file == "/etc/ssl/litellm-ca.pem" &&
         reloaded_profiles.servers[1].settings.ignore_tls_errors &&
         reloaded_profiles.servers[1].settings.context == 16384 && reloaded_profiles.servers[1].settings.system_information,
         "Server profile roundtrip lost or mixed settings");
+    {
+      Settings mistral; mistral.provider = "mistral"; mistral.url = find_provider_preset("mistral")->url;
+      mistral.port = find_provider_preset("mistral")->port; mistral.authenticate = true; mistral.token = "mistral-key";
+      require(endpoint(mistral) == "https://api.mistral.ai/v1/chat/completions", "Mistral endpoint URL");
+      Settings google; google.provider = "google"; google.url = find_provider_preset("google")->url;
+      google.port = find_provider_preset("google")->port; google.authenticate = true; google.token = "gemini-key";
+      require(endpoint(google) == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "Google AI endpoint URL");
+      Settings vertex; vertex.provider = "vertex"; vertex.url = find_provider_preset("vertex")->url;
+      vertex.port = find_provider_preset("vertex")->port; vertex.authenticate = true; vertex.token = "vertex-token";
+      require(endpoint(vertex).ends_with("/endpoints/openapi/chat/completions"), "Vertex AI endpoint URL");
+      Settings custom; custom.provider = "custom"; custom.url = "http://127.0.0.1/v1"; custom.port = 9000;
+      save_settings(root / "config/custom.json", custom);
+      require(load_settings(root / "config/custom.json").provider == "custom", "Custom provider roundtrip");
+      Settings bad_provider = custom; bad_provider.provider = "unknown";
+      rejects([&] { save_settings(root / "config/bad-provider.json", bad_provider); });
+    }
     const auto profile_bytes = midnight::read_private_state(profile_path, 16 * 1024 * 1024);
     auto invalid = profiles; invalid.selected = "missing";
     rejects([&] { save_server_profiles(profile_path, invalid); });

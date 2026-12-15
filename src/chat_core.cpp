@@ -103,6 +103,7 @@ void write(const std::filesystem::path& path, const std::string& data) {
   if (!result) fail(result.error());
 }
 void validate(const Settings& s) {
+  if (!find_provider_preset(s.provider)) fail("Unknown endpoint provider.");
   if (s.context < 2048 || s.context > 131072 || s.reply < 128 || s.reply > 16384 || s.reply > s.context / 2)
     fail("Context must be 2048–131072 tokens; reply must be 128–16384 and at most half the context.");
   if (s.tool_rounds < 1 || s.tool_rounds > 32 || s.tool_calls < 1 || s.tool_calls > 64 || s.request_timeout < 60 || s.request_timeout > 3600)
@@ -620,6 +621,13 @@ Settings profile_settings(JsonObject* o) {
     if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) fail("Invalid tool setting.");
     return static_cast<bool>(json_node_get_boolean(n));
   };
+  if (json_object_has_member(o, "provider")) s.provider = string(o, "provider");
+  else if (s.url == "http://localhost/v1" && s.port == 11434 && !s.authenticate) s.provider = "ollama";
+  else if (s.url == "http://localhost/v1" && s.port == 8080 && !s.authenticate) s.provider = "llamacpp";
+  else if (s.port == 4000) s.provider = "litellm";
+  else if (s.url == "https://api.mistral.ai/v1") s.provider = "mistral";
+  else if (s.url == "https://generativelanguage.googleapis.com/v1beta/openai") s.provider = "google";
+  else s.provider = "custom";
   if (json_object_has_member(o, "tls_ca_file")) s.tls_ca_file = string(o, "tls_ca_file");
   s.ignore_tls_errors = flag("ignore_tls_errors");
   s.file_search = flag("file_search"); s.system_information = flag("system_information");
@@ -630,7 +638,7 @@ Settings profile_settings(JsonObject* o) {
   validate(s); return s;
 }
 void profile_settings(Builder& b, const Settings& s) {
-  b.begin(); b.text("url", s.url); b.text("model", s.model);
+  b.begin(); b.text("provider", s.provider); b.text("url", s.url); b.text("model", s.model);
   b.text("token", s.authenticate ? s.token : ""); b.boolean("authenticate", s.authenticate);
   b.text("tls_ca_file", s.tls_ca_file); b.boolean("ignore_tls_errors", s.ignore_tls_errors);
   b.integer("port", s.port); b.integer("context", s.context); b.integer("reply", s.reply);

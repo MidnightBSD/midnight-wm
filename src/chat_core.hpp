@@ -18,6 +18,7 @@ inline constexpr std::size_t max_title_bytes = 256, max_summary_bytes = 32768,
     max_message_bytes = 256 * 1024, max_tool_arguments_bytes = 4096, max_tool_result_bytes = 8192;
 
 struct Settings {
+  std::string provider{"ollama"};
   std::string url{"http://localhost/v1"}, model, token;
   int port{11434}, context{8192}, reply{1024};
   int tool_rounds{12}, tool_calls{24}, request_timeout{900};
@@ -27,6 +28,29 @@ struct Settings {
   bool file_search{}, system_information{}, package_queries{}, web_search{};
   std::string search_provider{"brave"}, search_url, search_token;
 };
+struct ProviderPreset {
+  const char* id;
+  const char* label;
+  const char* url;
+  int port;
+  bool authenticate;
+};
+inline const std::vector<ProviderPreset>& provider_presets() {
+  static const std::vector<ProviderPreset> presets{
+    {"ollama", "Ollama", "http://localhost/v1", 11434, false},
+    {"llamacpp", "llama.cpp", "http://localhost/v1", 8080, false},
+    {"litellm", "LiteLLM", "https://localhost/v1", 4000, true},
+    {"mistral", "Mistral AI", "https://api.mistral.ai/v1", 0, true},
+    {"google", "Google AI (Gemini)", "https://generativelanguage.googleapis.com/v1beta/openai", 0, true},
+    {"vertex", "Google Cloud Vertex AI", "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT_ID/locations/us-central1/endpoints/openapi", 0, true},
+    {"custom", "Custom", "", 0, false},
+  };
+  return presets;
+}
+inline const ProviderPreset* find_provider_preset(const std::string& id) {
+  for (const auto& p : provider_presets()) if (p.id == id) return &p;
+  return nullptr;
+}
 inline constexpr std::size_t max_servers = 32;
 struct ServerProfile {
   std::string id, name;
