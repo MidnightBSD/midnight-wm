@@ -5,7 +5,23 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(BUILD_CHAT_ONLY "Build only midnightbsd-chat and its tests" OFF)
+
 find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+include(GNUInstallDirs)
+pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
+pkg_check_modules(CHAT REQUIRED IMPORTED_TARGET libsoup-3.0 json-glib-1.0 sqlite3)
+
+add_library(midnight_chat src/chat_core.cpp src/chat_tools.cpp src/private_state.cpp)
+target_include_directories(midnight_chat PUBLIC src)
+target_link_libraries(midnight_chat PUBLIC PkgConfig::CHAT Threads::Threads)
+target_compile_options(midnight_chat PRIVATE -Wall -Wextra -Wpedantic)
+add_executable(midnightbsd-chat src/chat.cpp)
+target_link_libraries(midnightbsd-chat PRIVATE midnight_chat PkgConfig::GTK3)
+target_compile_options(midnightbsd-chat PRIVATE -Wall -Wextra -Wpedantic)
+
+if(NOT BUILD_CHAT_ONLY)
 pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET
   xcb xcb-icccm xcb-keysyms xcb-xfixes xcb-randr xcb-xinerama xcb-sync xcb-screensaver cairo-xcb pangocairo
   gio-2.0 gio-unix-2.0 gdk-pixbuf-2.0 garcon-1 sqlite3)
@@ -41,16 +57,16 @@ pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
 add_executable(midnightbsd-settings src/settings.cpp)
 target_link_libraries(midnightbsd-settings PRIVATE midnight_core PkgConfig::GTK3)
 target_compile_options(midnightbsd-settings PRIVATE -Wall -Wextra -Wpedantic)
-target_compile_definitions(midnightbsd-settings PRIVATE MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
-
-pkg_check_modules(CHAT REQUIRED IMPORTED_TARGET libsoup-3.0 json-glib-1.0 sqlite3)
-add_library(midnight_chat src/chat_core.cpp src/chat_tools.cpp src/private_state.cpp)
-target_include_directories(midnight_chat PUBLIC src)
-target_link_libraries(midnight_chat PUBLIC PkgConfig::CHAT)
-target_compile_options(midnight_chat PRIVATE -Wall -Wextra -Wpedantic)
-add_executable(midnightbsd-chat src/chat.cpp)
-target_link_libraries(midnightbsd-chat PRIVATE midnight_chat PkgConfig::GTK3)
-target_compile_options(midnightbsd-chat PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(midnightbsd-settings PRIVATE
+  MIDNIGHT_WM_VERSION="${PROJECT_VERSION}"
+  MIDNIGHT_WM_BACKGROUND_DIR="${CMAKE_INSTALL_FULL_DATADIR}/backgrounds/midnightbsd")
+target_compile_definitions(midnight_core PRIVATE
+  MIDNIGHT_WM_BACKGROUND_DIR="${CMAKE_INSTALL_FULL_DATADIR}/backgrounds/midnightbsd")
+target_compile_definitions(midnight-wm PRIVATE
+  MIDNIGHT_WM_SEARCH_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnightbsd-search"
+  MIDNIGHT_WM_SETTINGS_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnightbsd-settings"
+  MIDNIGHT_WM_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/midnight-wm"
+  MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
 
 add_executable(midnightbsd-search src/search.cpp)
 target_link_libraries(midnightbsd-search PRIVATE PkgConfig::GTK3)
@@ -69,35 +85,21 @@ target_include_directories(midnightbsd-open-folder PRIVATE src)
 target_link_libraries(midnightbsd-open-folder PRIVATE PkgConfig::GIO)
 target_compile_options(midnightbsd-open-folder PRIVATE -Wall -Wextra -Wpedantic)
 
-include(GNUInstallDirs)
-target_compile_definitions(midnightbsd-settings PRIVATE
-  MIDNIGHT_WM_BACKGROUND_DIR="${CMAKE_INSTALL_FULL_DATADIR}/backgrounds/midnightbsd")
-target_compile_definitions(midnight_core PRIVATE
-  MIDNIGHT_WM_BACKGROUND_DIR="${CMAKE_INSTALL_FULL_DATADIR}/backgrounds/midnightbsd")
-target_compile_definitions(midnight-wm PRIVATE
-  MIDNIGHT_WM_SEARCH_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnightbsd-search"
-  MIDNIGHT_WM_SETTINGS_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnightbsd-settings"
-  MIDNIGHT_WM_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/midnight-wm"
-  MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
 add_executable(midnightbsd-session src/session_main.cpp src/session_manager.cpp)
-find_package(Threads REQUIRED)
 target_link_libraries(midnightbsd-session PRIVATE midnight_xsmp Threads::Threads)
-target_link_libraries(midnight_chat PUBLIC Threads::Threads)
 target_compile_options(midnightbsd-session PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(midnightbsd-session PRIVATE
   MIDNIGHT_WM_VERSION="${PROJECT_VERSION}"
   MIDNIGHT_WM_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnight-wm")
-install(TARGETS midnight-wm midnightbsd-chat midnightbsd-search midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES data/midnightbsd-chat.desktop data/midnightbsd-settings.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
-install(FILES data/icons/midnightbsd-chat.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
-install(FILES data/icons/midnightbsd-chat-48.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps RENAME midnightbsd-chat.png)
+install(TARGETS midnight-wm midnightbsd-search midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/midnightbsd-settings.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/midnight-wm.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/xsessions)
 install(FILES data/config.ini data/MidnightBSDLogo.svg data/MidnightBSDLogo22x22.png
         DESTINATION ${CMAKE_INSTALL_DATADIR}/midnight-wm)
 install(FILES data/midnight.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)
 install(FILES data/midnightworkspace-portals.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal)
 install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/midnight-wm)
-install(FILES man/man1/midnightbsd-chat.1 man/man1/midnight-wm.1 man/man1/midnightbsd-settings.1 man/man1/midnightbsd-search.1 man/man1/midnightbsd-system-monitor.1
+install(FILES man/man1/midnight-wm.1 man/man1/midnightbsd-settings.1 man/man1/midnightbsd-search.1 man/man1/midnightbsd-system-monitor.1
               man/man1/midnightbsd-open-folder.1
         DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 
@@ -315,6 +317,18 @@ add_executable(bluetooth_fixture tests/bluetooth_fixture.cpp)
 add_executable(bluetooth_test tests/bluetooth_test.cpp)
 target_link_libraries(bluetooth_test PRIVATE midnight_core)
 add_test(NAME bluetooth_test COMMAND bluetooth_test $<TARGET_FILE:bluetooth_fixture>)
+endif()
+
+install(TARGETS midnightbsd-chat RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES data/midnightbsd-chat.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/icons/midnightbsd-chat.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES data/icons/midnightbsd-chat-48.png DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps RENAME midnightbsd-chat.png)
+install(FILES man/man1/midnightbsd-chat.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+
+enable_testing()
+find_program(XVFB Xvfb)
+find_package(Python3 COMPONENTS Interpreter)
+find_program(DBUS_RUN_SESSION dbus-run-session)
 
 add_executable(chat_test tests/chat_test.cpp)
 target_link_libraries(chat_test PRIVATE midnight_chat Threads::Threads)

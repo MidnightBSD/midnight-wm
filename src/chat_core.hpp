@@ -20,6 +20,8 @@ struct Settings {
   int port{11434}, context{8192}, reply{1024};
   int tool_rounds{12}, tool_calls{24}, request_timeout{900};
   bool authenticate{};
+  std::string tls_ca_file;
+  bool ignore_tls_errors{};
   bool file_search{}, system_information{}, package_queries{}, web_search{};
   std::string search_provider{"brave"}, search_url, search_token;
 };

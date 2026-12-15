@@ -23,7 +23,7 @@ while a request runs. Removing a server does not delete conversations.
 Choose Settings to configure an HTTP or HTTPS base URL, port, optional bearer
 token, and context and reply token limits.
 The default endpoint is http://localhost/v1 on port 11434 (Ollama).
-For llama.cpp use port 8080.
+For llama.cpp use port 8080; for LiteLLM use port 4000 with bearer token authentication.
 Port zero preserves the URL port or the scheme default.
 Use Refresh models to populate the editable model dropdown from /v1/models.
 The base path defaults to /v1; /chat/completions is appended for chat requests.
@@ -89,8 +89,10 @@ Output is
 bounded and explicitly truncated when needed to fit context. Stop also cancels
 tools. The application cannot execute arbitrary model-generated commands or
 install or remove packages.
-TLS certificates are verified, redirects are rejected, and environment proxies
-are not used. Authentication is omitted unless explicitly enabled.
+TLS certificates are verified by default; an optional PEM CA certificate file can
+be configured per server, or certificate validation can be ignored via the opt-in
+setting (insecure).
+Redirects are rejected, and environment proxies are not used. Authentication is omitted unless explicitly enabled.
 Tokens are stored in a private file, not encrypted; use HTTPS when appropriate.
 Saving a profile that sends a bearer token over http:// to a host other than
 loopback asks for confirmation first.

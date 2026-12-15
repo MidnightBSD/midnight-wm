@@ -4,6 +4,8 @@
 """Bounded local HTTP fixtures; no external endpoint or user settings."""
 import http.server
 import json
+import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -96,16 +98,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 thread = threading.Thread(target=server.serve_forever, daemon=True)
 thread.start()
+https_server = None
 try:
     with tempfile.TemporaryDirectory(prefix='midnight-chat-protocol-') as root:
-        subprocess.run([sys.argv[1], 'http://127.0.0.1/v1', str(server.server_port), root], check=True, timeout=45)
+        env = os.environ.copy()
+        cert_path = os.path.join(root, 'server.pem')
+        key_path = os.path.join(root, 'server.key')
+        subprocess.run([
+            'openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+            '-keyout', key_path, '-out', cert_path, '-days', '1',
+            '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost'
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        https_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+        https_server.socket = ctx.wrap_socket(https_server.socket, server_side=True)
+        https_thread = threading.Thread(target=https_server.serve_forever, daemon=True)
+        https_thread.start()
+        env['MIDNIGHT_TEST_HTTPS_PORT'] = str(https_server.server_port)
+        env['MIDNIGHT_TEST_HTTPS_CA'] = cert_path
+        subprocess.run([sys.argv[1], 'http://127.0.0.1/v1', str(server.server_port), root], env=env, check=True, timeout=45)
     assert any(auth is None and body for _, auth, body in requests)
     assert any(auth == 'Bearer fixture-secret' and body for _, auth, body in requests)
     assert not any(path == '/leaked' for path, _, _ in requests)
     assert any(body and 'messages' in body and 'Summarize' in body['messages'][0]['content'] for _, _, body in requests)
     assert sum(path == '/proxy/api/ps' for path, _, _ in requests) == 2, 'discovery cache'
     assert any(path == '/tokenizer/tokenize' for path, _, _ in requests), 'tokenizer calibration'
-    print('PASS: HTTP requests verified, no auth header in no-auth mode, bearer token in auth mode')
+    print('PASS: HTTP and HTTPS (custom CA + opt-in ignore) requests verified')
 finally:
+    if https_server is not None:
+        https_server.shutdown()
+        https_server.server_close()
     server.shutdown()
     server.server_close()

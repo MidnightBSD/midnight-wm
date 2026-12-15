@@ -392,13 +392,57 @@ struct Chat {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(auth), initial.authenticate);
     gtk_grid_attach(GTK_GRID(grid), auth, 0, 3, 2, 1);
     auto* token = entry("_Token", initial.token, 4); gtk_entry_set_visibility(GTK_ENTRY(token), FALSE);
-    auto* context = entry("_Context tokens", std::to_string(initial.context), 5);
-    auto* reply = entry("Maximum _reply tokens", std::to_string(initial.reply), 6);
-    auto* timeout = entry("Request _deadline (seconds)", std::to_string(initial.request_timeout), 7);
+    auto* tls_ca = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(tls_ca), initial.tls_ca_file.c_str());
+    gtk_entry_set_width_chars(GTK_ENTRY(tls_ca), 28);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(tls_ca), "/path/to/ca.pem (optional)");
+    accessible(tls_ca, "TLS CA certificate file");
+    auto* tls_ca_label = gtk_label_new_with_mnemonic("TLS CA c_ertificate (PEM)");
+    gtk_label_set_mnemonic_widget(GTK_LABEL(tls_ca_label), tls_ca);
+    gtk_widget_set_halign(tls_ca_label, GTK_ALIGN_START);
+    auto* tls_ca_browse = gtk_button_new_with_label("Browse...");
+    accessible(tls_ca_browse, "Browse for TLS CA certificate file");
+    auto* tls_ca_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(tls_ca_box), tls_ca, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(tls_ca_box), tls_ca_browse, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), tls_ca_label, 0, 5, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), tls_ca_box, 1, 5, 1, 1);
+    struct BrowseTlsData { GtkWidget* parent; GtkWidget* entry; };
+    BrowseTlsData browse_tls_data{dialog, tls_ca};
+    g_signal_connect(tls_ca_browse, "clicked", G_CALLBACK(+[](GtkButton*, gpointer raw) {
+      auto* data = static_cast<BrowseTlsData*>(raw);
+      auto* chooser = gtk_file_chooser_dialog_new("Select TLS CA Certificate (PEM)", GTK_WINDOW(data->parent),
+          GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, nullptr);
+      auto* filter = gtk_file_filter_new();
+      gtk_file_filter_set_name(filter, "PEM certificates (*.pem, *.crt, *.cer)");
+      gtk_file_filter_add_pattern(filter, "*.pem");
+      gtk_file_filter_add_pattern(filter, "*.crt");
+      gtk_file_filter_add_pattern(filter, "*.cer");
+      gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(chooser), filter);
+      auto* all_filter = gtk_file_filter_new();
+      gtk_file_filter_set_name(all_filter, "All files");
+      gtk_file_filter_add_pattern(all_filter, "*");
+      gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(chooser), all_filter);
+      const std::string current = gtk_entry_get_text(GTK_ENTRY(data->entry));
+      if (!current.empty()) gtk_file_chooser_set_filename(GTK_FILE_CHOOSER(chooser), current.c_str());
+      if (gtk_dialog_run(GTK_DIALOG(chooser)) == GTK_RESPONSE_ACCEPT) {
+        if (auto* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser))) {
+          gtk_entry_set_text(GTK_ENTRY(data->entry), path);
+          g_free(path);
+        }
+      }
+      gtk_widget_destroy(chooser);
+    }), &browse_tls_data);
+    auto* ignore_tls = gtk_check_button_new_with_mnemonic("_Ignore TLS certificate errors (insecure)");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ignore_tls), initial.ignore_tls_errors);
+    gtk_grid_attach(GTK_GRID(grid), ignore_tls, 0, 6, 2, 1);
+    auto* context = entry("_Context tokens", std::to_string(initial.context), 7);
+    auto* reply = entry("Maximum _reply tokens", std::to_string(initial.reply), 8);
+    auto* timeout = entry("Request _deadline (seconds)", std::to_string(initial.request_timeout), 9);
     accessible(timeout, "Request timeout (seconds)");
-    auto* note = gtk_label_new("Ollama: http://localhost/v1, port 11434\nllama.cpp: http://localhost/v1, port 8080\nContext is a fallback and cap; reported smaller limits apply automatically.\nOlder turns compact before the budget is full. Estimates are conservative.\nTokens are saved in a private file; HTTP sends them without encryption.");
+    auto* note = gtk_label_new("Ollama: http://localhost/v1, port 11434\nllama.cpp: http://localhost/v1, port 8080\nLiteLLM: https://localhost/v1, port 4000 (with bearer token)\nContext is a fallback and cap; reported smaller limits apply automatically.\nOlder turns compact before the budget is full. Estimates are conservative.\nTokens are saved in a private file; HTTP sends them without encryption.");
     gtk_label_set_line_wrap(GTK_LABEL(note), TRUE); gtk_label_set_max_width_chars(GTK_LABEL(note), 58);
-    gtk_grid_attach(GTK_GRID(grid), note, 0, 8, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), note, 0, 10, 2, 1);
     auto* tools = gtk_grid_new(); gtk_grid_set_row_spacing(GTK_GRID(tools), 10); gtk_grid_set_column_spacing(GTK_GRID(tools), 12);
     gtk_container_set_border_width(GTK_CONTAINER(tools), 16);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), tools, gtk_label_new("Tools"));
@@ -451,6 +495,17 @@ struct Chat {
         Settings next = initial;
         next.url = gtk_entry_get_text(GTK_ENTRY(url)); next.port = integer(port);
         next.token = gtk_entry_get_text(GTK_ENTRY(token)); next.authenticate = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(auth));
+        next.tls_ca_file = gtk_entry_get_text(GTK_ENTRY(tls_ca));
+        next.ignore_tls_errors = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ignore_tls));
+        if (!next.tls_ca_file.empty()) {
+          GError* tls_error = nullptr;
+          if (auto* db = g_tls_file_database_new(next.tls_ca_file.c_str(), &tls_error)) g_object_unref(db);
+          else {
+            std::string msg = tls_error ? tls_error->message : "Invalid TLS CA certificate file.";
+            g_clear_error(&tls_error);
+            throw std::runtime_error("TLS CA certificate failed: " + msg);
+          }
+        }
         next.context = integer(context); next.reply = integer(reply);
         next.request_timeout = integer(timeout);
         next.tool_rounds = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(rounds));
