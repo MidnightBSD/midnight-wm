@@ -483,8 +483,12 @@ struct Chat {
       gtk_grid_attach(GTK_GRID(tools), w, 0, row, 2, 1); return w;
     };
     auto* files = toggle("_File search (indexed filenames only)", initial.file_search, 0);
-    auto* system = toggle("System _information (OS, CPU, memory, uptime)", initial.system_information, 1);
+    auto* system = toggle("System _information (OS, CPU, memory, disk, processes, uptime)", initial.system_information, 1);
+#if defined(__linux__)
+    auto* packages = toggle("_Package searches (apt/dpkg, read-only)", initial.package_queries, 2);
+#else
     auto* packages = toggle("_Mport package searches (read-only)", initial.package_queries, 2);
+#endif
     auto* web = toggle("_Web search", initial.web_search, 3);
     auto* provider = gtk_combo_box_text_new();
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(provider), "brave", "Brave Search");

@@ -64,8 +64,9 @@ configure the usable capacity after accounting for gateway prompts and tools.
 This setting does not reconfigure the server.
 .Pp
 Responses are displayed as plain text after generation completes.
-The Tools settings tab optionally enables filename search, system information,
-read-only mport package queries, and web search. All tools are disabled by default.
+The Tools settings tab optionally enables filename search, system information
+(OS, CPU, memory, disk space, process count and load),
+read-only mport (MidnightBSD) or apt/dpkg (Debian/Ubuntu) package queries, and web search. All tools are disabled by default.
 A tool-capable model is required when enabled. File search returns readable
 indexed paths without reading contents. Package queries use the installed
 registry or cached index without updating either. A dedicated count tool returns
