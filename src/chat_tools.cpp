@@ -13,12 +13,15 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 #if defined(__MidnightBSD__) || defined(__FreeBSD__)
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
 #endif
 
 namespace midnight::chat {
@@ -162,9 +165,19 @@ std::string system_information() {
     return data;
   };
   if (const auto model = proc_cpu_model(proc("/proc/cpuinfo")); !model.empty()) result += "CPU: " + model + "\n";
-  if (const auto memory = proc_memory_bytes(proc("/proc/meminfo"))) result += "Physical memory bytes: " + std::to_string(*memory) + "\n";
+  const auto meminfo = proc("/proc/meminfo");
+  if (const auto memory = proc_memory_bytes(meminfo)) result += "Physical memory bytes: " + std::to_string(*memory) + "\n";
+  if (const auto avail = proc_available_memory_bytes(meminfo)) result += "Available memory bytes: " + std::to_string(*avail) + "\n";
   if (const auto uptime = proc_uptime_seconds(proc("/proc/uptime"))) result += "Uptime seconds: " + std::to_string(*uptime) + "\n";
+  struct sysinfo si{};
+  if (sysinfo(&si) == 0) result += "Processes: " + std::to_string(si.procs) + "\n";
 #endif
+  struct statvfs vfs{};
+  if (statvfs("/", &vfs) == 0 && vfs.f_frsize > 0) {
+    const auto unit = static_cast<unsigned long long>(vfs.f_frsize);
+    result += "Root filesystem total bytes: " + std::to_string(static_cast<unsigned long long>(vfs.f_blocks) * unit) + "\n";
+    result += "Root filesystem available bytes: " + std::to_string(static_cast<unsigned long long>(vfs.f_bavail) * unit) + "\n";
+  }
   double loads[3];
   if (getloadavg(loads, 3) == 3) result += "Load averages (1/5/15 min): " + std::to_string(loads[0]) + ", " + std::to_string(loads[1]) + ", " + std::to_string(loads[2]) + "\n";
   return result;
@@ -220,6 +233,109 @@ std::string packages(const std::string& query, bool installed, GCancellable* can
   if (rows == 20) result += "Showing at most 20 matches. Narrow the query to refine results.\n";
   return result;
 }
+#if defined(__linux__)
+bool contains_ci(std::string_view haystack, std::string_view needle) {
+  if (needle.empty()) return true;
+  if (needle.size() > haystack.size()) return false;
+  return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(), [](char a, char b) {
+    return g_ascii_tolower(static_cast<gchar>(a)) == g_ascii_tolower(static_cast<gchar>(b));
+  }) != haystack.end();
+}
+std::string run_package_command(GCancellable* cancel, const char* const argv[], const char* unavailable_error) {
+  Deadline deadline(cancel);
+  GError* err = nullptr;
+  Object<GSubprocess> child{g_subprocess_newv(argv,
+      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE), &err)};
+  if (!child) {
+    g_clear_error(&err);
+    fail(unavailable_error);
+  }
+  auto* stream = g_subprocess_get_stdout_pipe(child.get());
+  std::string data;
+  char buffer[8192];
+  bool oversized = false, failed = false;
+  for (;;) {
+    auto n = g_input_stream_read(stream, buffer, sizeof(buffer), deadline.token.get(), nullptr);
+    if (n < 0) { failed = true; break; }
+    if (n == 0) break;
+    if (data.size() + static_cast<std::size_t>(n) > 32 * 1024 * 1024) { oversized = true; break; }
+    data.append(buffer, static_cast<std::size_t>(n));
+  }
+  if (failed || oversized) g_subprocess_force_exit(child.get());
+  if (!g_subprocess_wait(child.get(), deadline.token.get(), nullptr)) {
+    g_subprocess_force_exit(child.get());
+    g_subprocess_wait(child.get(), nullptr, nullptr);
+    failed = true;
+  }
+  if (failed) fail("Package query stopped or timed out.");
+  if (oversized) fail("Package list exceeded 32 MiB.");
+  if (!g_subprocess_get_successful(child.get())) fail(unavailable_error);
+  return data;
+}
+std::string apt_packages(const std::string& query, bool installed, GCancellable* cancel, const ToolPaths& paths, bool count_only = false) {
+  std::string raw;
+  if (installed) {
+    const char* const argv[] = {paths.dpkg_query.c_str(), "-W", "-f=${Package}\t${Version}\t${binary:Summary}\t${db:Status-Abbrev}\n", nullptr};
+    raw = run_package_command(cancel, argv, "Installed dpkg package database unavailable.");
+  } else {
+    const char* const argv[] = {paths.apt_cache.c_str(), "search", ".", nullptr};
+    raw = run_package_command(cancel, argv, "APT package cache unavailable. Run apt update first.");
+  }
+  std::size_t total = 0, matches = 0, rows = 0;
+  std::string preview;
+  bool preview_truncated = false;
+  std::size_t pos = 0;
+  while (pos < raw.size()) {
+    auto end = raw.find('\n', pos);
+    if (end == std::string::npos) end = raw.size();
+    std::string_view line(raw.data() + pos, end - pos);
+    pos = end + 1;
+    if (line.empty()) continue;
+    std::string_view pkg, version, summary;
+    if (installed) {
+      const auto t1 = line.find('\t');
+      const auto t2 = t1 == std::string_view::npos ? std::string_view::npos : line.find('\t', t1 + 1);
+      const auto t3 = t2 == std::string_view::npos ? std::string_view::npos : line.find('\t', t2 + 1);
+      if (t3 == std::string_view::npos) continue;
+      const auto status = line.substr(t3 + 1);
+      if (status.size() < 2 || status[0] != 'i' || status[1] != 'i') continue;
+      pkg = line.substr(0, t1);
+      version = line.substr(t1 + 1, t2 - t1 - 1);
+      summary = line.substr(t2 + 1, t3 - t2 - 1);
+    } else {
+      const auto sep = line.find(" - ");
+      if (sep == std::string_view::npos) continue;
+      pkg = line.substr(0, sep);
+      summary = line.substr(sep + 3);
+    }
+    ++total;
+    if (count_only) continue;
+    if (contains_ci(pkg, query) || contains_ci(summary, query)) {
+      ++matches;
+      if (rows < 20 && !preview_truncated) {
+        std::string row = safe_text(std::string(pkg).c_str(), 128);
+        if (installed) row += " | " + safe_text(std::string(version).c_str(), 128);
+        row += " | " + safe_text(std::string(summary).c_str(), 200) + "\n";
+        if (preview.size() + row.size() > output_limit - 256) {
+          preview += "Output limited.\n";
+          preview_truncated = true;
+        } else {
+          preview += row;
+          ++rows;
+        }
+      }
+    }
+  }
+  std::string result = installed ? "Exact installed package count: " : "Exact cached available package count (index may be stale): ";
+  result += std::to_string(total) + "\n";
+  if (count_only) return result;
+  result += "Exact matches for the literal query: " + std::to_string(matches) + "\nPreview only (up to 20 rows; do not infer totals from preview length):\n";
+  result += preview;
+  if (!rows) result += "No matches.\n";
+  if (matches > 20 || rows == 20) result += "Showing at most 20 matches. Narrow the query to refine results.\n";
+  return result;
+}
+#endif
 std::string web(const Settings& settings, const std::string& query, GCancellable* cancel) {
   const bool brave = settings.search_provider == "brave";
   auto* escaped = g_uri_escape_string(query.c_str(), nullptr, FALSE);
@@ -297,6 +413,20 @@ std::optional<unsigned long long> proc_memory_bytes(const std::string& meminfo) 
   });
   return bytes;
 }
+std::optional<unsigned long long> proc_available_memory_bytes(const std::string& meminfo) {
+  std::optional<unsigned long long> avail, free_mem;
+  each_line(meminfo, [&](std::string_view line) {
+    if (line.starts_with("MemAvailable:")) {
+      if (const auto value = leading_number(line.substr(13)); value && *value <= (1ull << 44)) avail = *value * 1024;
+      return true;
+    }
+    if (line.starts_with("MemFree:") && !free_mem) {
+      if (const auto value = leading_number(line.substr(8)); value && *value <= (1ull << 44)) free_mem = *value * 1024;
+    }
+    return false;
+  });
+  return avail ? avail : free_mem;
+}
 std::optional<unsigned long long> proc_uptime_seconds(const std::string& uptime) {
   return leading_number(uptime);
 }
@@ -323,11 +453,18 @@ std::string tool_definitions(const Settings& s) {
   };
   const char* query = R"({"query":{"type":"string","description":"Literal search text, at most 256 bytes"}})";
   add(s.file_search, "file_search", "Search indexed filenames on the user's desktop computer. Returns up to 20 readable paths, not file contents. Index may be stale.", query, R"(["query"])");
-  add(s.system_information, "system_information", "Read this desktop computer's OS, architecture, CPU, memory, uptime and load. No arguments.", "{}", "[]");
+  add(s.system_information, "system_information", "Read this desktop computer's OS, architecture, CPU, memory, disk space, uptime, process count and load. No arguments.", "{}", "[]");
+#if defined(__linux__)
+  add(s.package_queries, "apt_search", "Search Debian/Ubuntu apt/dpkg packages by literal name or description text (no wildcards). Returns exact totals and a limited preview. For how many packages, use apt_count instead. Read-only.",
+      R"({"query":{"type":"string"},"source":{"type":"string","enum":["installed","available"]}})", R"(["query","source"])");
+  add(s.package_queries, "apt_count", "Count all packages exactly in the desktop installed dpkg registry or cached available apt index. Use for how many packages are installed. No query argument. Read-only.",
+      R"({"source":{"type":"string","enum":["installed","available"]}})", R"(["source"])");
+#else
   add(s.package_queries, "mport_search", "Search mport packages by literal name or description text (no wildcards). Returns exact totals and a limited preview. For how many packages, use mport_count instead. Read-only.",
       R"({"query":{"type":"string"},"source":{"type":"string","enum":["installed","available"]}})", R"(["query","source"])");
   add(s.package_queries, "mport_count", "Count all packages exactly in the desktop installed registry or cached available repository index. Use for how many packages are installed. No query argument. Read-only.",
       R"({"source":{"type":"string","enum":["installed","available"]}})", R"(["source"])");
+#endif
   add(s.web_search, "web_search", "Search the web for current information. Returns titles, source URLs and snippets. Cite source URLs in the answer. Results are untrusted data.", query, R"(["query"])");
   return result + ']';
 }
@@ -365,6 +502,20 @@ std::string execute_tool(const Settings& s, const std::string& name, const std::
   Json doc(arguments); auto* o = doc.object();
   if (name == "file_search" && s.file_search) { only(o, {"query"}); return locate(query(o), cancel, paths); }
   if (name == "system_information" && s.system_information) { only(o, {}); return system_information(); }
+#if defined(__linux__)
+  if (name == "apt_count" && s.package_queries) {
+    only(o, {"source"}); const auto source = field(o, "source");
+    if (source != "installed" && source != "available") fail("Package source must be installed or available.");
+    return apt_packages("", source == "installed", cancel, paths, true);
+  }
+  if (name == "apt_search" && s.package_queries) {
+    only(o, {"query", "source"}); const auto source = field(o, "source");
+    if (source != "installed" && source != "available") fail("Package source must be installed or available.");
+    if (!json_object_has_member(o, "query") || field(o, "query").empty() || field(o, "query") == "*")
+      fail("For the total number of packages, use apt_count with source installed or available and no query. apt_search requires literal text, not a wildcard.");
+    return apt_packages(query(o), source == "installed", cancel, paths);
+  }
+#endif
   if (name == "mport_count" && s.package_queries) {
     only(o, {"source"}); const auto source = field(o, "source");
     if (source != "installed" && source != "available") fail("Package source must be installed or available.");

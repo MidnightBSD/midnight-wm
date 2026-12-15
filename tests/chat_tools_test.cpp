@@ -76,6 +76,38 @@ int main(int argc, char** argv) {
     auto disabled = s; disabled.package_queries = false;
     rejects([&] { execute_tool(disabled, "mport_count", R"({"source":"installed"})", cancel, paths); });
     require(execute_tool(s, "system_information", "{}", cancel).find("Operating system:") != std::string::npos, "native system information");
+    require(execute_tool(s, "system_information", "{}", cancel).find("Root filesystem total bytes:") != std::string::npos, "filesystem resource usage");
+    require(proc_available_memory_bytes("MemTotal: 1024 kB\nMemAvailable: 512 kB\n") == 512ULL * 1024, "MemAvailable parsing");
+    require(proc_available_memory_bytes("MemFree: 256 kB\n") == 256ULL * 1024, "MemFree fallback parsing");
+#if defined(__linux__)
+    require(execute_tool(s, "system_information", "{}", cancel).find("Available memory bytes:") != std::string::npos, "Linux available memory");
+    require(execute_tool(s, "system_information", "{}", cancel).find("Processes:") != std::string::npos, "Linux process count");
+    paths.dpkg_query = (root / "dpkg-query-fixture").string();
+    {
+      std::ofstream dq(paths.dpkg_query);
+      dq << "#!/bin/sh\nprintf 'curl\\t8.5.0\\tcommand line tool for transferring data\\tii \\n"
+            "old-pkg\\t1.0\\tremoved config\\trc \\n"
+            "libcurl4\\t8.5.0\\teasy-to-use client-side URL transfer library\\tii \\n'\n";
+    }
+    chmod(paths.dpkg_query.c_str(), 0700);
+    paths.apt_cache = (root / "apt-cache-fixture").string();
+    {
+      std::ofstream ac(paths.apt_cache);
+      ac << "#!/bin/sh\nprintf 'curl - command line tool for transferring data\\nwget - retrieves files from the web\\n'\n";
+    }
+    chmod(paths.apt_cache.c_str(), 0700);
+    require(execute_tool(s, "apt_count", R"({"source":"installed"})", cancel, paths) == "Exact installed package count: 2\n", "apt installed count");
+    const auto apt_inst = execute_tool(s, "apt_search", R"({"query":"CURL","source":"installed"})", cancel, paths);
+    require(apt_inst.find("Exact matches for the literal query: 2\n") != std::string::npos &&
+        apt_inst.find("curl | 8.5.0 | command line tool") != std::string::npos &&
+        apt_inst.find("old-pkg") == std::string::npos, "apt installed search");
+    require(execute_tool(s, "apt_count", R"({"source":"available"})", cancel, paths).find("2\n") != std::string::npos, "apt available count");
+    const auto apt_avail = execute_tool(s, "apt_search", R"({"query":"wget","source":"available"})", cancel, paths);
+    require(apt_avail.find("Exact matches for the literal query: 1\n") != std::string::npos &&
+        apt_avail.find("wget | retrieves files from the web") != std::string::npos, "apt available search");
+    rejects([&] { execute_tool(s, "apt_search", R"({"query":"*","source":"installed"})", cancel, paths); });
+    rejects([&] { execute_tool(disabled, "apt_count", R"({"source":"installed"})", cancel, paths); });
+#endif
     rejects([&] { execute_tool(s, "system_information", R"({"command":"whoami"})", cancel); });
     rejects([&] { execute_tool(s, "file_search", R"({"query":"test"})", cancel); });
     s.file_search = true;

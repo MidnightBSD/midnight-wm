@@ -10,6 +10,8 @@ struct ToolPaths {
   std::string locate{"/usr/bin/locate"};
   std::string installed{"/var/db/mport/master.db"};
   std::string available{"/var/db/mport/index.db"};
+  std::string dpkg_query{"/usr/bin/dpkg-query"};
+  std::string apt_cache{"/usr/bin/apt-cache"};
 };
 // Descriptions contain no credentials. Executors accept only the advertised schema.
 std::string tool_definitions(const Settings& settings);
@@ -22,5 +24,6 @@ bool tools_enabled(const Settings& settings);
 // Values are bounded and sanitized; absent or malformed input yields no value.
 std::string proc_cpu_model(const std::string& cpuinfo);
 std::optional<unsigned long long> proc_memory_bytes(const std::string& meminfo);
+std::optional<unsigned long long> proc_available_memory_bytes(const std::string& meminfo);
 std::optional<unsigned long long> proc_uptime_seconds(const std::string& uptime);
 }

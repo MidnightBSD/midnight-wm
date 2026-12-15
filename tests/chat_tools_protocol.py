@@ -111,7 +111,10 @@ try:
     # fixture-repeat pass has no local tool, so it searches once without asking.
     assert sum(row[0] == 'search' for row in seen[repeat_end:]) == 2, 'declined search must not reach the provider'
     schemas = next(row[1]['tools'] for row in seen if row[0] == 'chat' and 'tools' in row[1])
-    assert {tool['function']['name'] for tool in schemas} == {'file_search', 'system_information', 'mport_search', 'mport_count', 'web_search'}
+    assert {tool['function']['name'] for tool in schemas} in (
+        {'file_search', 'system_information', 'mport_search', 'mport_count', 'web_search'},
+        {'file_search', 'system_information', 'apt_search', 'apt_count', 'web_search'},
+    )
     print('PASS: tool call/result protocol and model credentials isolated from search provider')
 finally:
     server.shutdown()
