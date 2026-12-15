@@ -191,6 +191,10 @@ int main(int argc, char** argv) {
         reloaded_profiles.servers[1].settings.context == 16384 && reloaded_profiles.servers[1].settings.system_information,
         "Server profile roundtrip lost or mixed settings");
     {
+      Settings openai; openai.provider = "openai"; openai.url = find_provider_preset("openai")->url;
+      openai.port = find_provider_preset("openai")->port; openai.authenticate = find_provider_preset("openai")->authenticate;
+      openai.token = "openai-key";
+      require(openai.authenticate && endpoint(openai) == "https://api.openai.com/v1/chat/completions", "OpenAI endpoint URL");
       Settings mistral; mistral.provider = "mistral"; mistral.url = find_provider_preset("mistral")->url;
       mistral.port = find_provider_preset("mistral")->port; mistral.authenticate = true; mistral.token = "mistral-key";
       require(endpoint(mistral) == "https://api.mistral.ai/v1/chat/completions", "Mistral endpoint URL");

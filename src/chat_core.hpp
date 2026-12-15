@@ -40,6 +40,7 @@ inline const std::vector<ProviderPreset>& provider_presets() {
     {"ollama", "Ollama", "http://localhost/v1", 11434, false},
     {"llamacpp", "llama.cpp", "http://localhost/v1", 8080, false},
     {"litellm", "LiteLLM", "https://localhost/v1", 4000, true},
+    {"openai", "OpenAI", "https://api.openai.com/v1", 0, true},
     {"mistral", "Mistral AI", "https://api.mistral.ai/v1", 0, true},
     {"google", "Google AI (Gemini)", "https://generativelanguage.googleapis.com/v1beta/openai", 0, true},
     {"vertex", "Google Cloud Vertex AI", "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/PROJECT_ID/locations/us-central1/endpoints/openapi", 0, true},
