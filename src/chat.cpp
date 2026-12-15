@@ -32,7 +32,10 @@ struct Job {
 };
 struct Chat {
   GtkApplication* app{};
-  GtkWidget *window{}, *list{}, *transcript{}, *input{}, *status{}, *send{}, *stop{}, *model{}, *refresh{}, *settings_button{}, *remove{}, *reset{}, *compact_button{};
+  GtkWidget *window{}, *list{}, *transcript{}, *input{}, *status{}, *send{}, *stop{}, *model{}, *refresh{}, *settings_button{}, *stats_button{}, *remove{}, *reset{}, *compact_button{};
+  GtkWidget *stats_window{}, *stats_summary{};
+  GtkListStore* stats_store{};
+  std::map<std::string, ModelStats> model_stats;
   std::filesystem::path settings_path{std::filesystem::path(g_get_user_config_dir()) / "midnightbsd-chat/settings.json"};
   std::filesystem::path history_path{std::filesystem::path(g_get_user_data_dir()) / "midnightbsd-chat/conversations.json"};
   Settings settings;
@@ -336,6 +339,10 @@ struct Chat {
           auto it = std::find_if(self.threads.begin(), self.threads.end(), [&](const auto& t) { return t.id == job->thread.id; });
           const bool summarized = it != self.threads.end() && job->thread.compacted > it->compacted;
           if (it != self.threads.end()) *it = std::move(job->thread);
+          if (!job->compacting) {
+            record_model_stats(self.model_stats, job->settings.model, job->context);
+            self.refresh_stats();
+          }
           if (self.persist()) {
             std::string summary = job->compacting ? "Context compacted."
                 : summarized ? "Reply received; older context compacted." : "Reply received.";
@@ -560,6 +567,99 @@ struct Chat {
     }
     gtk_widget_destroy(dialog);
   }
+  void refresh_stats() {
+    if (!stats_window || !stats_store || !stats_summary) return;
+    gtk_list_store_clear(stats_store);
+    std::size_t total_replies = 0, total_samples = 0;
+    std::uint64_t total_in = 0, total_out = 0;
+    double total_tps_sum = 0.0;
+    for (const auto& [name, entry] : model_stats) {
+      total_replies += entry.replies;
+      total_in += entry.input_tokens;
+      total_out += entry.output_tokens;
+      total_tps_sum += entry.tokens_per_second_sum;
+      total_samples += entry.tokens_per_second_samples;
+      char rate[32] = "-";
+      if (entry.tokens_per_second_samples)
+        std::snprintf(rate, sizeof(rate), "%.1f", entry.average_tokens_per_second());
+      GtkTreeIter iter;
+      gtk_list_store_append(stats_store, &iter);
+      gtk_list_store_set(stats_store, &iter,
+          0, name.c_str(),
+          1, std::to_string(entry.replies).c_str(),
+          2, std::to_string(entry.input_tokens).c_str(),
+          3, std::to_string(entry.output_tokens).c_str(),
+          4, std::to_string(entry.total_tokens()).c_str(),
+          5, rate,
+          -1);
+    }
+    if (!total_replies) {
+      gtk_label_set_text(GTK_LABEL(stats_summary), "No replies recorded in this session yet.");
+      return;
+    }
+    std::string summary = "Session total: " + std::to_string(total_replies) +
+        (total_replies == 1 ? " reply, " : " replies, ") +
+        std::to_string(total_in) + " in, " + std::to_string(total_out) + " out (" +
+        std::to_string(total_in + total_out) + " total)";
+    if (total_samples) {
+      char rate[32];
+      std::snprintf(rate, sizeof(rate), ", avg %.1f tok/s", total_tps_sum / static_cast<double>(total_samples));
+      summary += rate;
+    }
+    gtk_label_set_text(GTK_LABEL(stats_summary), summary.c_str());
+  }
+  void show_stats() {
+    if (stats_window) {
+      refresh_stats();
+      gtk_window_present(GTK_WINDOW(stats_window));
+      return;
+    }
+    stats_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(stats_window), "Session Statistics");
+    gtk_window_set_icon_name(GTK_WINDOW(stats_window), "midnightbsd-chat");
+    gtk_window_set_default_size(GTK_WINDOW(stats_window), 660, 320);
+    if (window) gtk_window_set_transient_for(GTK_WINDOW(stats_window), GTK_WINDOW(window));
+    auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    gtk_container_add(GTK_CONTAINER(stats_window), box);
+    stats_store = gtk_list_store_new(6, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
+    auto* tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(stats_store));
+    g_object_unref(stats_store);
+    accessible(tree, "Per-model session statistics");
+    const char* headers[] = {"Model", "Replies", "Input tokens", "Output tokens", "Total tokens", "Avg tok/s"};
+    for (int i = 0; i < 6; ++i) {
+      auto* renderer = gtk_cell_renderer_text_new();
+      if (i > 0) g_object_set(renderer, "xalign", 1.0f, nullptr);
+      auto* col = gtk_tree_view_column_new_with_attributes(headers[i], renderer, "text", i, nullptr);
+      if (i == 0) { gtk_tree_view_column_set_expand(col, TRUE); gtk_tree_view_column_set_resizable(col, TRUE); }
+      gtk_tree_view_append_column(GTK_TREE_VIEW(tree), col);
+    }
+    auto* scroller = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_container_add(GTK_CONTAINER(scroller), tree);
+    gtk_box_pack_start(GTK_BOX(box), scroller, TRUE, TRUE, 0);
+    stats_summary = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(stats_summary), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(stats_summary), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), stats_summary, FALSE, FALSE, 0);
+    auto* buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(box), buttons, FALSE, FALSE, 0);
+    button(buttons, "_Reset stats", +[](Chat& s) { s.model_stats.clear(); s.refresh_stats(); });
+    auto* close_btn = gtk_button_new_with_mnemonic("_Close");
+    gtk_box_pack_end(GTK_BOX(buttons), close_btn, FALSE, FALSE, 0);
+    g_signal_connect(close_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer p) {
+      auto& s = *static_cast<Chat*>(p);
+      if (s.stats_window) gtk_widget_destroy(s.stats_window);
+    }), this);
+    g_signal_connect(stats_window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer p) {
+      auto& s = *static_cast<Chat*>(p);
+      s.stats_window = nullptr;
+      s.stats_store = nullptr;
+      s.stats_summary = nullptr;
+    }), this);
+    refresh_stats();
+    gtk_widget_show_all(stats_window);
+  }
   static GtkWidget* scroll(GtkWidget* child) {
     auto* s = gtk_scrolled_window_new(nullptr, nullptr);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(s), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
@@ -607,6 +707,8 @@ struct Chat {
     gtk_box_pack_start(GTK_BOX(bar), model, TRUE, TRUE, 0);
     refresh = button(bar, "_Refresh models", +[](Chat& s) { s.start(true); });
     settings_button = button(bar, "S_ettings", +[](Chat& s) { s.configure(); });
+    stats_button = button(bar, "Stats", +[](Chat& s) { s.show_stats(); });
+    gtk_widget_set_tooltip_text(stats_button, "Show per-model token usage and throughput for this session");
     auto* pane = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL); gtk_paned_set_position(GTK_PANED(pane), 210);
     gtk_box_pack_start(GTK_BOX(outer), pane, TRUE, TRUE, 0);
     auto* side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); gtk_paned_pack1(GTK_PANED(pane), side, FALSE, FALSE);
@@ -655,6 +757,7 @@ struct Chat {
     }), this);
     g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer p) {
       auto& s = *static_cast<Chat*>(p); s.window = nullptr;
+      if (s.stats_window) gtk_widget_destroy(s.stats_window);
       if (s.cancellable) g_cancellable_cancel(s.cancellable);
     }), this);
     try { profiles = load_server_profiles(settings_path); settings = chosen(profiles).settings; refresh_servers(); }

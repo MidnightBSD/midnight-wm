@@ -3,8 +3,10 @@
 #pragma once
 #include <gio/gio.h>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -71,6 +73,28 @@ struct ContextInfo {
   int output_tokens{};
   double tokens_per_second{};
 };
+struct ModelStats {
+  std::size_t replies{};
+  std::uint64_t input_tokens{};
+  std::uint64_t output_tokens{};
+  double tokens_per_second_sum{};
+  std::size_t tokens_per_second_samples{};
+  std::uint64_t total_tokens() const { return input_tokens + output_tokens; }
+  double average_tokens_per_second() const {
+    return tokens_per_second_samples ? tokens_per_second_sum / static_cast<double>(tokens_per_second_samples) : 0.0;
+  }
+};
+inline void record_model_stats(std::map<std::string, ModelStats>& stats, const std::string& model, const ContextInfo& info) {
+  if (model.empty()) return;
+  auto& entry = stats[model];
+  ++entry.replies;
+  if (info.input_tokens > 0) entry.input_tokens += static_cast<std::uint64_t>(info.input_tokens);
+  if (info.output_tokens > 0) entry.output_tokens += static_cast<std::uint64_t>(info.output_tokens);
+  if (info.tokens_per_second > 0.0) {
+    entry.tokens_per_second_sum += info.tokens_per_second;
+    ++entry.tokens_per_second_samples;
+  }
+}
 // Best-effort, bounded discovery. The configured context remains an upper bound.
 // Answers from a reachable server are cached per server and model for five
 // minutes; forget_context_limits() drops the cache after settings change.

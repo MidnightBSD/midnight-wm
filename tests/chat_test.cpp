@@ -42,6 +42,17 @@ int main(int argc, char** argv) {
       timed_t = complete(timed, std::move(timed_t), cancel, &timed_info);
       require(timed_info.input_tokens == 120 && timed_info.output_tokens == 30 && timed_info.tokens_per_second == 42.5,
           "Server timings.predicted_per_second not used");
+      std::map<std::string, ModelStats> session_stats;
+      record_model_stats(session_stats, s.model, reply_info);
+      ContextInfo second_reply = reply_info;
+      second_reply.input_tokens = 80; second_reply.output_tokens = 20; second_reply.tokens_per_second = 0.0;
+      record_model_stats(session_stats, s.model, second_reply);
+      record_model_stats(session_stats, timed.model, timed_info);
+      require(session_stats[s.model].replies == 2 && session_stats[s.model].input_tokens == 200 &&
+          session_stats[s.model].output_tokens == 50 && session_stats[s.model].total_tokens() == 250 &&
+          session_stats[s.model].average_tokens_per_second() == reply_info.tokens_per_second &&
+          session_stats[timed.model].replies == 1 && session_stats[timed.model].average_tokens_per_second() == 42.5,
+          "Per-model session statistics aggregation failed");
     }
     t.messages.push_back({"user", "What name did I tell you? Answer with just the name."});
     t = complete(s, t, cancel);
