@@ -39,6 +39,17 @@
 #include <pwd.h>
 #include <unistd.h>
 #include <vm/vm_param.h>
+#elif defined(__linux__)
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <mntent.h>
+#include <pwd.h>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
+#include <unistd.h>
 #endif
 
 #include "battery.hpp"
@@ -340,6 +351,89 @@ std::optional<double> read_celsius(const std::vector<int>& mib, int scale) {
   if (!value || *value <= 0 || scale <= 0) return std::nullopt;
   return static_cast<double>(*value) / scale - 273.15;
 }
+#elif defined(__linux__)
+std::string read_small_file(const std::filesystem::path& path, std::size_t limit = 65536) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::string data(limit, '\0');
+  in.read(data.data(), static_cast<std::streamsize>(limit));
+  data.resize(static_cast<std::size_t>(in.gcount()));
+  return data;
+}
+
+std::string trim_copy(std::string_view sv) {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n'))
+    sv.remove_prefix(1);
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n'))
+    sv.remove_suffix(1);
+  return std::string(sv);
+}
+
+struct LinuxProcStat {
+  std::string name;
+  char state{'?'};
+  uint64_t ticks{};
+  gint64 start{};
+  uint64_t rss_pages{};
+};
+
+bool parse_linux_proc_stat(pid_t pid, LinuxProcStat& out) {
+  const auto data = read_small_file(std::format("/proc/{}/stat", pid), 8192);
+  if (data.empty()) return false;
+  const auto open = data.find('(');
+  const auto close = data.rfind(')');
+  if (open == std::string::npos || close == std::string::npos || close <= open) return false;
+  out.name = data.substr(open + 1, close - open - 1);
+  if (close + 2 >= data.size()) return false;
+  std::istringstream iss(data.substr(close + 2));
+  char st = '?';
+  if (!(iss >> st)) return false;
+  out.state = st;
+  // Fields after state: ppid(4) pgrp(5) session(6) tty_nr(7) tpgid(8) flags(9)
+  // minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15)
+  // cutime(16) cstime(17) priority(18) nice(19) num_threads(20) itrealvalue(21)
+  // starttime(22) vsize(23) rss(24)
+  uint64_t utime = 0, stime = 0, starttime = 0, rss = 0;
+  std::string skip;
+  for (int field = 4; field <= 24; ++field) {
+    if (field == 14) { if (!(iss >> utime)) return false; }
+    else if (field == 15) { if (!(iss >> stime)) return false; }
+    else if (field == 22) { if (!(iss >> starttime)) return false; }
+    else if (field == 24) { if (!(iss >> rss)) return false; }
+    else { if (!(iss >> skip)) return false; }
+  }
+  out.ticks = utime + stime;
+  out.start = static_cast<gint64>(starttime);
+  out.rss_pages = rss;
+  if (out.name.size() >= 15) {
+    const auto cmdline = read_small_file(std::format("/proc/{}/cmdline", pid), 4096);
+    if (!cmdline.empty()) {
+      const auto nul = cmdline.find('\0');
+      std::string_view arg0(cmdline.data(), nul == std::string::npos ? cmdline.size() : nul);
+      if (const auto slash = arg0.rfind('/'); slash != std::string_view::npos) arg0.remove_prefix(slash + 1);
+      if (arg0.starts_with(out.name)) out.name = std::string(arg0);
+    }
+  }
+  out.name = shown(out.name);
+  return true;
+}
+
+std::optional<uint64_t> parse_meminfo_kb(const std::string& meminfo, std::string_view key) {
+  std::size_t pos = 0;
+  while (pos < meminfo.size()) {
+    auto end = meminfo.find('\n', pos);
+    if (end == std::string::npos) end = meminfo.size();
+    std::string_view line = std::string_view(meminfo).substr(pos, end - pos);
+    pos = end + 1;
+    if (!line.starts_with(key)) continue;
+    line.remove_prefix(key.size());
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    uint64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(line.data(), line.data() + line.size(), value);
+    if (ec == std::errc{} && ptr != line.data()) return value * 1024ULL;
+  }
+  return std::nullopt;
+}
 #endif
 
 enum ProcessColumn { PID, NAME, USER, STATE, CPU, MEMORY, START, OWNER, PROCESS_COLUMNS };
@@ -406,6 +500,12 @@ struct Monitor {
   gint64 battery_read_time{};
   std::array<long, CPUSTATES> previous_cpu{};
   bool have_cpu{};
+  uint64_t previous_received{}, previous_sent{};
+  gint64 previous_network_time{};
+#elif defined(__linux__)
+  uint64_t previous_cpu_total{}, previous_cpu_idle{};
+  bool have_cpu{};
+  std::unordered_map<pid_t, uint64_t> previous_proc_ticks;
   uint64_t previous_received{}, previous_sent{};
   gint64 previous_network_time{};
 #endif
@@ -660,6 +760,16 @@ struct Monitor {
       refresh();
       return;
     }
+#elif defined(__linux__)
+    LinuxProcStat current;
+    struct stat proc_st{};
+    if (!parse_linux_proc_stat(pid, current) || stat(std::format("/proc/{}", pid).c_str(), &proc_st) != 0 ||
+        current.start != start || static_cast<guint>(proc_st.st_uid) != owner) {
+      message(GTK_MESSAGE_INFO, std::format("“{}” has already exited.", name),
+          "The process list has been refreshed.");
+      refresh();
+      return;
+    }
 #endif
     if (kill(pid, signal_number) != 0) {
       const int error = errno;
@@ -738,9 +848,15 @@ struct Monitor {
     if (tick_count % 30 == 0) sensors_discovered = false;
     sample_sensors();
     if (tick_count++ % 5 == 0) sample_mounts();
+#elif defined(__linux__)
+    if (tick_count % 150 == 0) users.clear();
+    sample_resources();
+    sample_processes();
+    sample_sensors();
+    if (tick_count++ % 5 == 0) sample_mounts();
 #else
-    gtk_label_set_text(GTK_LABEL(status), "System sampling requires MidnightBSD or FreeBSD.");
-    if (sensor_status) gtk_label_set_text(GTK_LABEL(sensor_status), "Sensors require MidnightBSD or FreeBSD.");
+    gtk_label_set_text(GTK_LABEL(status), "System sampling requires MidnightBSD, FreeBSD, or Linux.");
+    if (sensor_status) gtk_label_set_text(GTK_LABEL(sensor_status), "Sensors require MidnightBSD, FreeBSD, or Linux.");
 #endif
   }
 
@@ -767,8 +883,44 @@ struct Monitor {
     const auto release = sysctl_text("kern.osrelease");
     set_hardware_label(hardware_os, system.empty() || release.empty() ? "Unavailable" : system + " " + release);
     sample_drives();
+#elif defined(__linux__)
+    const auto cpuinfo = read_small_file("/proc/cpuinfo");
+    std::string model;
+    std::istringstream cpu_iss(cpuinfo);
+    for (std::string line; std::getline(cpu_iss, line);) {
+      const auto colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      const auto key = trim_copy(std::string_view(line).substr(0, colon));
+      if (key == "model name" || key == "Model" || key == "cpu model") {
+        model = trim_copy(std::string_view(line).substr(colon + 1));
+        break;
+      }
+    }
+    const long logical_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    set_hardware_label(hardware_cpu, model.empty() ? "Unavailable" :
+        logical_cpus > 0 ? std::format("{} ({} logical CPUs)", model, logical_cpus) : model);
+
+    const auto meminfo = read_small_file("/proc/meminfo");
+    const auto physical = parse_meminfo_kb(meminfo, "MemTotal:");
+    set_hardware_label(hardware_ram, physical && *physical ? size_label(static_cast<double>(*physical)) : "Unavailable");
+
+    const auto swap_total = parse_meminfo_kb(meminfo, "SwapTotal:");
+    const auto swap_free = parse_meminfo_kb(meminfo, "SwapFree:");
+    if (swap_total) {
+      if (*swap_total == 0) set_hardware_label(hardware_swap, "No swap configured");
+      else if (swap_free) {
+        const auto used = *swap_total > *swap_free ? *swap_total - *swap_free : 0;
+        set_hardware_label(hardware_swap, std::format("{} allocated · {} used · {} available",
+            size_label(static_cast<double>(*swap_total)), size_label(static_cast<double>(used)),
+            size_label(static_cast<double>(*swap_total - used))));
+      } else set_hardware_label(hardware_swap, std::format("{} allocated", size_label(static_cast<double>(*swap_total))));
+    } else set_hardware_label(hardware_swap, "Unavailable");
+
+    struct utsname u{};
+    set_hardware_label(hardware_os, uname(&u) == 0 ? std::format("{} {}", u.sysname, u.release) : "Linux");
+    sample_drives();
 #else
-    set_hardware_label(hardware_cpu, "Requires MidnightBSD or FreeBSD");
+    set_hardware_label(hardware_cpu, "Requires MidnightBSD, FreeBSD, or Linux");
     set_hardware_label(hardware_ram, "Unavailable");
     set_hardware_label(hardware_swap, "Unavailable");
     set_hardware_label(hardware_os, "Unavailable");
@@ -778,6 +930,17 @@ struct Monitor {
 
   static void set_hardware_label(GtkWidget* label, const std::string& value) {
     if (label) gtk_label_set_text(GTK_LABEL(label), shown(value).c_str());
+  }
+
+  void set_sensor_row(std::unordered_map<std::string, GtkTreeIter>& seen, const std::string& key,
+      const std::string& group, const std::string& name, const std::string& reading,
+      const std::string& limit, const std::string& source) {
+    GtkTreeIter row;
+    if (const auto existing = sensor_rows.find(key); existing != sensor_rows.end()) row = existing->second;
+    else gtk_list_store_append(sensors, &row);
+    gtk_list_store_set(sensors, &row, SENSOR_GROUP, shown(group).c_str(), SENSOR_NAME, shown(name).c_str(),
+        SENSOR_READING, reading.c_str(), SENSOR_LIMIT, limit.c_str(), SENSOR_SOURCE, shown(source).c_str(), -1);
+    seen.insert_or_assign(key, row);
   }
 
 #if defined(__FreeBSD__) || defined(__MidnightBSD__)
@@ -985,17 +1148,6 @@ struct Monitor {
     } else gtk_label_set_text(GTK_LABEL(network.label), "Network data unavailable");
   }
 
-  void set_sensor_row(std::unordered_map<std::string, GtkTreeIter>& seen, const std::string& key,
-      const std::string& group, const std::string& name, const std::string& reading,
-      const std::string& limit, const std::string& source) {
-    GtkTreeIter row;
-    if (const auto existing = sensor_rows.find(key); existing != sensor_rows.end()) row = existing->second;
-    else gtk_list_store_append(sensors, &row);
-    gtk_list_store_set(sensors, &row, SENSOR_GROUP, shown(group).c_str(), SENSOR_NAME, shown(name).c_str(),
-        SENSOR_READING, reading.c_str(), SENSOR_LIMIT, limit.c_str(), SENSOR_SOURCE, shown(source).c_str(), -1);
-    seen.insert_or_assign(key, row);
-  }
-
   void sample_sensors() {
     if (!sensors) return;
     if (!sensors_discovered) {
@@ -1087,6 +1239,267 @@ struct Monitor {
       gtk_list_store_set(mounts, &row, DEVICE, device.c_str(), MOUNT, mount_point.c_str(),
           TYPE, fs_type.c_str(), TOTAL, total_text.c_str(), USED, used_text.c_str(),
           AVAILABLE, available_text.c_str(), PERCENT, percent, -1);
+    }
+  }
+#elif defined(__linux__)
+  uint64_t last_cpu_delta_{};
+
+  void sample_resources() {
+    last_cpu_delta_ = 0;
+    const auto stat_text = read_small_file("/proc/stat", 4096);
+    std::istringstream stat_iss(stat_text);
+    std::string cpu_label;
+    uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    if ((stat_iss >> cpu_label >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal) && cpu_label == "cpu") {
+      const uint64_t total = user + nice + sys + idle + iowait + irq + softirq + steal;
+      const uint64_t idle_total = idle + iowait;
+      if (have_cpu && total > previous_cpu_total) {
+        const uint64_t delta_total = total - previous_cpu_total;
+        const uint64_t delta_idle = idle_total >= previous_cpu_idle ? idle_total - previous_cpu_idle : 0;
+        last_cpu_delta_ = delta_total;
+        const double percent = 100.0 * static_cast<double>(delta_total - std::min(delta_total, delta_idle)) /
+            static_cast<double>(delta_total);
+        cpu.add(percent);
+        gtk_label_set_text(GTK_LABEL(cpu.label), std::format("CPU usage: {:.1f}%", percent).c_str());
+      }
+      previous_cpu_total = total;
+      previous_cpu_idle = idle_total;
+      have_cpu = true;
+    } else gtk_label_set_text(GTK_LABEL(cpu.label), "CPU data unavailable");
+
+    const auto meminfo = read_small_file("/proc/meminfo");
+    const auto total_mem = parse_meminfo_kb(meminfo, "MemTotal:");
+    auto avail_mem = parse_meminfo_kb(meminfo, "MemAvailable:");
+    if (!avail_mem) avail_mem = parse_meminfo_kb(meminfo, "MemFree:");
+    if (total_mem && *total_mem > 0 && avail_mem) {
+      const uint64_t used = *total_mem > *avail_mem ? *total_mem - *avail_mem : 0;
+      const double percent = 100.0 * static_cast<double>(used) / static_cast<double>(*total_mem);
+      memory.add(percent);
+      gtk_label_set_text(GTK_LABEL(memory.label),
+          std::format("Memory: {} used of {} ({:.1f}%)", size_label(static_cast<double>(used)),
+              size_label(static_cast<double>(*total_mem)), percent).c_str());
+    } else gtk_label_set_text(GTK_LABEL(memory.label), "Memory data unavailable");
+
+    const auto net_text = read_small_file("/proc/net/dev", 32768);
+    if (!net_text.empty()) {
+      uint64_t received = 0, sent = 0;
+      std::istringstream net_iss(net_text);
+      for (std::string line; std::getline(net_iss, line);) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const auto iface = trim_copy(std::string_view(line).substr(0, colon));
+        if (iface == "lo" || iface.empty()) continue;
+        std::istringstream row_iss(line.substr(colon + 1));
+        uint64_t rx = 0, tx = 0, skip = 0;
+        if (!(row_iss >> rx)) continue;
+        for (int i = 0; i < 7; ++i) if (!(row_iss >> skip)) break;
+        if (!(row_iss >> tx)) continue;
+        received += rx;
+        sent += tx;
+      }
+      const gint64 now = g_get_monotonic_time();
+      if (previous_network_time && now > previous_network_time) {
+        const double seconds = static_cast<double>(now - previous_network_time) / G_USEC_PER_SEC;
+        const double down = received >= previous_received ? static_cast<double>(received - previous_received) / seconds : 0.0;
+        const double up = sent >= previous_sent ? static_cast<double>(sent - previous_sent) / seconds : 0.0;
+        network.add(down, up);
+        network.ceiling = std::max({1024.0, down * 1.2, up * 1.2, network.ceiling * 0.98});
+        gtk_label_set_text(GTK_LABEL(network.label),
+            std::format("Receive: {}/s     Send: {}/s", size_label(down), size_label(up)).c_str());
+      }
+      previous_received = received;
+      previous_sent = sent;
+      previous_network_time = now;
+    } else gtk_label_set_text(GTK_LABEL(network.label), "Network data unavailable");
+  }
+
+  void sample_processes() {
+    std::error_code ec;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    std::unordered_map<pid_t, GtkTreeIter> seen;
+    std::unordered_map<pid_t, uint64_t> next_ticks;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+      if (ec) break;
+      const auto fname = entry.path().filename().string();
+      if (fname.empty() || !std::all_of(fname.begin(), fname.end(), [](unsigned char c) { return std::isdigit(c); }))
+        continue;
+      pid_t pid = 0;
+      const auto [ptr, p_ec] = std::from_chars(fname.data(), fname.data() + fname.size(), pid);
+      if (p_ec != std::errc{} || ptr != fname.data() + fname.size() || pid <= 0) continue;
+      LinuxProcStat info;
+      if (!parse_linux_proc_stat(pid, info)) continue;
+      struct stat st{};
+      if (stat(entry.path().c_str(), &st) != 0) continue;
+      auto [user_entry, inserted] = users.try_emplace(st.st_uid);
+      if (inserted) {
+        const auto* passwd = getpwuid(st.st_uid);
+        user_entry->second = passwd ? shown(passwd->pw_name) : std::to_string(st.st_uid);
+      }
+      const char* state = "Other";
+      switch (info.state) {
+        case 'R': state = "Running"; break;
+        case 'S': case 'D': case 'I': state = "Sleeping"; break;
+        case 'T': case 't': state = "Stopped"; break;
+        case 'Z': state = "Zombie"; break;
+      }
+      double cpu_pct = 0.0;
+      if (last_cpu_delta_ > 0) {
+        if (const auto prev = previous_proc_ticks.find(pid); prev != previous_proc_ticks.end() && info.ticks >= prev->second)
+          cpu_pct = 100.0 * static_cast<double>(info.ticks - prev->second) / static_cast<double>(last_cpu_delta_);
+      }
+      next_ticks.insert_or_assign(pid, info.ticks);
+      const auto bytes = static_cast<double>(info.rss_pages) * static_cast<double>(std::max(page_size, 0L));
+      const auto memory_text = size_label(bytes);
+      GtkTreeIter row;
+      if (const auto existing = process_rows.find(pid); existing != process_rows.end()) row = existing->second;
+      else gtk_list_store_append(processes, &row);
+      gtk_list_store_set(processes, &row, PID, pid, NAME, info.name.c_str(),
+          USER, user_entry->second.c_str(), STATE, state, CPU, cpu_pct,
+          MEMORY, memory_text.c_str(), START, info.start, OWNER, static_cast<guint>(st.st_uid), -1);
+      seen.insert_or_assign(pid, row);
+    }
+    for (auto& [pid, row] : process_rows)
+      if (!seen.contains(pid)) gtk_list_store_remove(processes, &row);
+    process_rows = std::move(seen);
+    previous_proc_ticks = std::move(next_ticks);
+    gtk_label_set_text(GTK_LABEL(status),
+        std::format("{} processes · refresh every 2 seconds", process_rows.size()).c_str());
+  }
+
+  void sample_drives() {
+    gtk_list_store_clear(drives);
+    int count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/sys/block", ec)) {
+      if (ec) break;
+      const auto name = entry.path().filename().string();
+      if (name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") ||
+          name.starts_with("dm-") || name.starts_with("md")) continue;
+      const auto sectors_text = trim_copy(read_small_file(entry.path() / "size", 64));
+      uint64_t sectors = 0;
+      std::from_chars(sectors_text.data(), sectors_text.data() + sectors_text.size(), sectors);
+      const std::string capacity = sectors > 0 ? size_label(static_cast<double>(sectors) * 512.0) : "No media";
+      const auto rot = trim_copy(read_small_file(entry.path() / "queue/rotational", 16));
+      const char* type = "Disk (type unknown)";
+      if (name.starts_with("sr")) type = "Optical";
+      else if (name.starts_with("vd") || name.starts_with("xvd")) type = "Virtual disk";
+      else if (name.starts_with("nvme") || rot == "0") type = "SSD";
+      else if (rot == "1") type = "Hard disk";
+      auto model = trim_copy(read_small_file(entry.path() / "device/model", 256));
+      if (model.empty()) model = "Unknown model";
+      const auto device = shown(std::format("/dev/{}", name));
+      GtkTreeIter row;
+      gtk_list_store_append(drives, &row);
+      gtk_list_store_set(drives, &row, DRIVE_DEVICE, device.c_str(), DRIVE_TYPE, type,
+          DRIVE_MODEL, shown(model).c_str(), DRIVE_SIZE, capacity.c_str(), -1);
+      ++count;
+    }
+    gtk_label_set_text(GTK_LABEL(hardware_status), count ?
+        std::format("{} drive{} found", count, count == 1 ? "" : "s").c_str() : "No drives found");
+  }
+
+  void sample_mounts() {
+    FILE* mtab = setmntent("/proc/mounts", "r");
+    if (!mtab) return;
+    gtk_list_store_clear(mounts);
+    struct mntent* ent = nullptr;
+    while ((ent = getmntent(mtab)) != nullptr) {
+      struct statvfs vfs{};
+      if (statvfs(ent->mnt_dir, &vfs) != 0 || !vfs.f_blocks || !vfs.f_frsize) continue;
+      const double unit = static_cast<double>(vfs.f_frsize);
+      const double total = static_cast<double>(vfs.f_blocks) * unit;
+      const double used = static_cast<double>(vfs.f_blocks - std::min(vfs.f_blocks, vfs.f_bfree)) * unit;
+      const double available = static_cast<double>(vfs.f_bavail) * unit;
+      const int percent = static_cast<int>(std::clamp(100.0 * used / total, 0.0, 100.0));
+      const auto total_text = size_label(total), used_text = size_label(used), available_text = size_label(available);
+      GtkTreeIter row;
+      gtk_list_store_append(mounts, &row);
+      gtk_list_store_set(mounts, &row, DEVICE, shown(ent->mnt_fsname).c_str(),
+          MOUNT, shown(ent->mnt_dir).c_str(), TYPE, shown(ent->mnt_type).c_str(),
+          TOTAL, total_text.c_str(), USED, used_text.c_str(),
+          AVAILABLE, available_text.c_str(), PERCENT, percent, -1);
+    }
+    endmntent(mtab);
+  }
+
+  void sample_sensors() {
+    if (!sensors) return;
+    std::unordered_map<std::string, GtkTreeIter> seen;
+    int temperatures = 0;
+    std::error_code ec;
+    for (const auto& hw : std::filesystem::directory_iterator("/sys/class/hwmon", ec)) {
+      if (ec) break;
+      const auto hw_name = trim_copy(read_small_file(hw.path() / "name", 128));
+      const std::string group = hw_name.empty() ? hw.path().filename().string() : hw_name;
+      for (const auto& file : std::filesystem::directory_iterator(hw.path(), ec)) {
+        if (ec) break;
+        const auto fname = file.path().filename().string();
+        if (fname.starts_with("temp") && fname.ends_with("_input")) {
+          const auto prefix = fname.substr(0, fname.size() - 6);
+          const auto val_text = trim_copy(read_small_file(file.path(), 64));
+          long milli = 0;
+          const auto [ptr, fec] = std::from_chars(val_text.data(), val_text.data() + val_text.size(), milli);
+          if (fec != std::errc{} || ptr != val_text.data() + val_text.size()) continue;
+          auto label = trim_copy(read_small_file(hw.path() / (prefix + "_label"), 128));
+          if (label.empty()) label = group + " " + prefix;
+          std::string limits;
+          for (const auto& [suffix, tag] : {std::pair{"_max", "max"}, std::pair{"_crit", "crit"}}) {
+            const auto lim_text = trim_copy(read_small_file(hw.path() / (prefix + suffix), 64));
+            long lim_milli = 0;
+            const auto [lp, lec] = std::from_chars(lim_text.data(), lim_text.data() + lim_text.size(), lim_milli);
+            if (lec == std::errc{} && lp == lim_text.data() + lim_text.size() && lim_milli > 0) {
+              if (!limits.empty()) limits += " · ";
+              limits += std::format("{} {:.1f} °C", tag, static_cast<double>(lim_milli) / 1000.0);
+            }
+          }
+          const auto key = hw.path().filename().string() + "/" + prefix;
+          set_sensor_row(seen, key, group, label, std::format("{:.1f} °C", static_cast<double>(milli) / 1000.0),
+              limits, key);
+          ++temperatures;
+        } else if (fname.starts_with("fan") && fname.ends_with("_input")) {
+          const auto prefix = fname.substr(0, fname.size() - 6);
+          const auto val_text = trim_copy(read_small_file(file.path(), 64));
+          long rpm = 0;
+          const auto [ptr, fec] = std::from_chars(val_text.data(), val_text.data() + val_text.size(), rpm);
+          if (fec != std::errc{} || ptr != val_text.data() + val_text.size() || rpm < 0) continue;
+          auto label = trim_copy(read_small_file(hw.path() / (prefix + "_label"), 128));
+          if (label.empty()) label = group + " " + prefix;
+          const auto key = hw.path().filename().string() + "/" + prefix;
+          set_sensor_row(seen, key, group, label, std::format("{} RPM", rpm), "", key);
+        }
+      }
+    }
+    const auto freq_text = trim_copy(read_small_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", 64));
+    long khz = 0;
+    if (const auto [fp, fec] = std::from_chars(freq_text.data(), freq_text.data() + freq_text.size(), khz);
+        fec == std::errc{} && fp == freq_text.data() + freq_text.size() && khz > 0) {
+      set_sensor_row(seen, "cpufreq", "Power", "CPU frequency", std::format("{} MHz", khz / 1000), "", "scaling_cur_freq");
+    }
+    for (const auto& ps : std::filesystem::directory_iterator("/sys/class/power_supply", ec)) {
+      if (ec) break;
+      const auto ps_type = trim_copy(read_small_file(ps.path() / "type", 64));
+      const auto ps_name = ps.path().filename().string();
+      if (ps_type == "Mains") {
+        const auto online = trim_copy(read_small_file(ps.path() / "online", 16));
+        if (!online.empty())
+          set_sensor_row(seen, "ps/" + ps_name, "Power", "AC power", online == "1" ? "Connected" : "Disconnected", "", ps_name);
+      } else if (ps_type == "Battery") {
+        const auto cap = trim_copy(read_small_file(ps.path() / "capacity", 16));
+        const auto st = trim_copy(read_small_file(ps.path() / "status", 64));
+        if (!cap.empty()) {
+          std::string text = cap + "%";
+          if (!st.empty()) text += " · " + st;
+          set_sensor_row(seen, "ps/" + ps_name, "Power", "Battery (" + ps_name + ")", text, "", ps_name);
+        }
+      }
+    }
+    for (auto& [key, row] : sensor_rows)
+      if (!seen.contains(key)) gtk_list_store_remove(sensors, &row);
+    sensor_rows = std::move(seen);
+    if (sensor_status) {
+      gtk_label_set_text(GTK_LABEL(sensor_status), (temperatures ?
+          std::format("{} temperature sensor{} · refresh every 2 seconds.", temperatures, temperatures == 1 ? "" : "s") :
+          std::string("No hwmon temperature sensors found.")).c_str());
     }
   }
 #endif
