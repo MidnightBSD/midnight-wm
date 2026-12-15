@@ -359,7 +359,7 @@ struct Chat {
               }
               summary += ")";
             }
-            self.message(summary + " Context: " + std::to_string(job->context.used) + " of " + std::to_string(job->context.tokens) + " tokens used, " +
+            self.message(summary + " Context: " + std::to_string(job->context.used) + " of " + std::to_string(job->context.tokens) + ", " +
                 job->context.source + "; " + job->context.tokenizer + ".");
           }
           self.render();
