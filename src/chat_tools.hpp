@@ -12,6 +12,7 @@ struct ToolPaths {
   std::string available{"/var/db/mport/index.db"};
   std::string dpkg_query{"/usr/bin/dpkg-query"};
   std::string apt_cache{"/usr/bin/apt-cache"};
+  std::string pkg{"/usr/local/sbin/pkg"};
 };
 // Descriptions contain no credentials. Executors accept only the advertised schema.
 std::string tool_definitions(const Settings& settings);

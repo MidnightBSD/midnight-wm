@@ -486,6 +486,8 @@ struct Chat {
     auto* system = toggle("System _information (OS, CPU, memory, disk, processes, uptime)", initial.system_information, 1);
 #if defined(__linux__)
     auto* packages = toggle("_Package searches (apt/dpkg, read-only)", initial.package_queries, 2);
+#elif defined(__FreeBSD__) && !defined(__MidnightBSD__)
+    auto* packages = toggle("_Package searches (pkg, read-only)", initial.package_queries, 2);
 #else
     auto* packages = toggle("_Mport package searches (read-only)", initial.package_queries, 2);
 #endif
