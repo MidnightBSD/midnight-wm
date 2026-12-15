@@ -67,6 +67,9 @@ struct ContextInfo {
   // were counted: the local estimate or the server's tokenizer.
   int used{};
   std::string tokenizer{"local estimate"};
+  int input_tokens{};
+  int output_tokens{};
+  double tokens_per_second{};
 };
 // Best-effort, bounded discovery. The configured context remains an upper bound.
 // Answers from a reachable server are cached per server and model for five

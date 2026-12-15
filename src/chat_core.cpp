@@ -185,7 +185,33 @@ std::string transport(const Settings& s, const char* method, const std::string& 
   }
   return response;
 }
-Message request(const Settings& s, const std::vector<Message>& messages, int tokens, GCancellable* cancel, bool allow_tools = false, bool finish_tools = false) {
+struct ReplyMetrics {
+  int input_tokens{};
+  int output_tokens{};
+  double tokens_per_second{};
+  double elapsed_seconds{};
+};
+std::optional<int> optional_count(JsonObject* obj, const char* key) {
+  if (!json_object_has_member(obj, key)) return std::nullopt;
+  auto* n = json_object_get_member(obj, key);
+  if (!n || !JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_INT64) return std::nullopt;
+  const auto v = json_node_get_int(n);
+  if (v < 0 || v > (1 << 30)) return std::nullopt;
+  return static_cast<int>(v);
+}
+std::optional<double> optional_rate(JsonObject* obj, const char* key) {
+  if (!json_object_has_member(obj, key)) return std::nullopt;
+  auto* n = json_object_get_member(obj, key);
+  if (!n || !JSON_NODE_HOLDS_VALUE(n)) return std::nullopt;
+  double v = 0.0;
+  if (json_node_get_value_type(n) == G_TYPE_DOUBLE) v = json_node_get_double(n);
+  else if (json_node_get_value_type(n) == G_TYPE_INT64) v = static_cast<double>(json_node_get_int(n));
+  else return std::nullopt;
+  if (!std::isfinite(v) || v <= 0.0 || v > 1e7) return std::nullopt;
+  return v;
+}
+Message request(const Settings& s, const std::vector<Message>& messages, int tokens, GCancellable* cancel,
+    bool allow_tools = false, bool finish_tools = false, ReplyMetrics* metrics = nullptr) {
   if (g_cancellable_is_cancelled(cancel)) fail("Request cancelled.");
   Builder b;
   b.begin(); b.text("model", s.model); b.boolean("stream", false); b.integer("max_tokens", tokens);
@@ -206,9 +232,28 @@ Message request(const Settings& s, const std::vector<Message>& messages, int tok
   }
   b.end_array(); b.end();
   const auto body = b.finish();
+  const auto started = std::chrono::steady_clock::now();
   const auto response = transport(s, "POST", endpoint(s), body, cancel);
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
   Document doc(response);
-  auto* choices = array(member(object(doc.root()), "choices"));
+  auto* root = object(doc.root());
+  if (metrics) {
+    metrics->elapsed_seconds = elapsed;
+    if (json_object_has_member(root, "usage")) {
+      if (auto* u = json_object_get_member(root, "usage"); u && JSON_NODE_HOLDS_OBJECT(u)) {
+        auto* usage = json_node_get_object(u);
+        if (auto p = optional_count(usage, "prompt_tokens")) metrics->input_tokens = *p;
+        if (auto c = optional_count(usage, "completion_tokens")) metrics->output_tokens = *c;
+      }
+    }
+    if (json_object_has_member(root, "timings")) {
+      if (auto* tm = json_object_get_member(root, "timings"); tm && JSON_NODE_HOLDS_OBJECT(tm)) {
+        if (auto r = optional_rate(json_node_get_object(tm), "predicted_per_second"))
+          metrics->tokens_per_second = *r;
+      }
+    }
+  }
+  auto* choices = array(member(root, "choices"));
   if (json_array_get_length(choices) == 0) fail("Server returned no choices.");
   auto* choice = object(json_array_get_element(choices, 0));
   auto* message = object(member(choice, "message"));
@@ -756,11 +801,18 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
   auto messages = build_context(r, t);
   Message final{"assistant", ""};
   bool local_ran = false;
+  int total_input_tokens = 0, total_output_tokens = 0;
+  double total_elapsed = 0.0, reported_tps = 0.0;
   for (unsigned round = 0; ; ++round) {
     if (cost(r, messages) > budget) fail("Tool results exceed the context budget. Increase context size or narrow the question.");
     const bool exhausted = round >= static_cast<unsigned>(s.tool_rounds) || final.tools.size() >= static_cast<std::size_t>(s.tool_calls);
     if (exhausted) messages.front().text += " The tool budget for this reply is exhausted. Answer now using the results already available. State what you found and what remains unresolved. Do not guess or request more tools.";
-    auto answer = request(s, messages, s.reply, cancel, !exhausted, exhausted);
+    ReplyMetrics round_metrics;
+    auto answer = request(s, messages, s.reply, cancel, !exhausted, exhausted, &round_metrics);
+    total_input_tokens += round_metrics.input_tokens;
+    total_output_tokens += round_metrics.output_tokens;
+    total_elapsed += round_metrics.elapsed_seconds;
+    if (round_metrics.tokens_per_second > 0.0) reported_tps = round_metrics.tokens_per_second;
     if (answer.tools.empty()) { final.text = std::move(answer.text); break; }
     // Execute only the remaining allowance, then request a final answer with
     // tools disabled. Never discard successful results just because the model
@@ -813,7 +865,14 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
     }
   }
   t.messages.push_back(std::move(final));
-  if (info) info->used = used_tokens(r, t);
+  if (info) {
+    info->used = used_tokens(r, t);
+    info->input_tokens = total_input_tokens;
+    info->output_tokens = total_output_tokens;
+    if (reported_tps > 0.0) info->tokens_per_second = reported_tps;
+    else if (total_output_tokens > 0 && total_elapsed > 0.0)
+      info->tokens_per_second = static_cast<double>(total_output_tokens) / total_elapsed;
+  }
   return t;
 }
 }

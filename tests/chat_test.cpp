@@ -30,8 +30,19 @@ int main(int argc, char** argv) {
     Thread t; t.id = "1afdb7f8-dff7-414a-b2bc-e0a56f2e8aa4";
     t.messages.push_back({"user", "My name is Robin. Please greet me in one short sentence."});
     s.reply = 128;
-    t = complete(s, t, cancel);
+    ContextInfo reply_info;
+    t = complete(s, t, cancel, &reply_info);
     std::cout << "First reply: " << t.messages.back().text << std::endl;
+    if (argc <= 4) {
+      require(reply_info.input_tokens == 120 && reply_info.output_tokens == 30 && reply_info.tokens_per_second > 0.0,
+          "Usage metrics or fallback throughput missing");
+      Settings timed = s; timed.model = "fixture-timings";
+      Thread timed_t; timed_t.id = t.id; timed_t.messages.push_back({"user", "Hello"});
+      ContextInfo timed_info;
+      timed_t = complete(timed, std::move(timed_t), cancel, &timed_info);
+      require(timed_info.input_tokens == 120 && timed_info.output_tokens == 30 && timed_info.tokens_per_second == 42.5,
+          "Server timings.predicted_per_second not used");
+    }
     t.messages.push_back({"user", "What name did I tell you? Answer with just the name."});
     t = complete(s, t, cancel);
     std::cout << "Context reply: " << t.messages.back().text << std::endl;
