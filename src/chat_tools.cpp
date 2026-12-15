@@ -233,7 +233,7 @@ std::string packages(const std::string& query, bool installed, GCancellable* can
   if (rows == 20) result += "Showing at most 20 matches. Narrow the query to refine results.\n";
   return result;
 }
-#if defined(__linux__)
+#if defined(__linux__) || (defined(__FreeBSD__) && !defined(__MidnightBSD__))
 bool contains_ci(std::string_view haystack, std::string_view needle) {
   if (needle.empty()) return true;
   if (needle.size() > haystack.size()) return false;
@@ -272,15 +272,8 @@ std::string run_package_command(GCancellable* cancel, const char* const argv[], 
   if (!g_subprocess_get_successful(child.get())) fail(unavailable_error);
   return data;
 }
-std::string apt_packages(const std::string& query, bool installed, GCancellable* cancel, const ToolPaths& paths, bool count_only = false) {
-  std::string raw;
-  if (installed) {
-    const char* const argv[] = {paths.dpkg_query.c_str(), "-W", "-f=${Package}\t${Version}\t${binary:Summary}\t${db:Status-Abbrev}\n", nullptr};
-    raw = run_package_command(cancel, argv, "Installed dpkg package database unavailable.");
-  } else {
-    const char* const argv[] = {paths.apt_cache.c_str(), "search", ".", nullptr};
-    raw = run_package_command(cancel, argv, "APT package cache unavailable. Run apt update first.");
-  }
+template<class ParseLine>
+std::string format_package_list(const std::string& raw, const std::string& query, bool installed, bool count_only, ParseLine&& parse_line) {
   std::size_t total = 0, matches = 0, rows = 0;
   std::string preview;
   bool preview_truncated = false;
@@ -288,33 +281,18 @@ std::string apt_packages(const std::string& query, bool installed, GCancellable*
   while (pos < raw.size()) {
     auto end = raw.find('\n', pos);
     if (end == std::string::npos) end = raw.size();
-    std::string_view line(raw.data() + pos, end - pos);
+    std::string_view line = std::string_view(raw).substr(pos, end - pos);
     pos = end + 1;
     if (line.empty()) continue;
     std::string_view pkg, version, summary;
-    if (installed) {
-      const auto t1 = line.find('\t');
-      const auto t2 = t1 == std::string_view::npos ? std::string_view::npos : line.find('\t', t1 + 1);
-      const auto t3 = t2 == std::string_view::npos ? std::string_view::npos : line.find('\t', t2 + 1);
-      if (t3 == std::string_view::npos) continue;
-      const auto status = line.substr(t3 + 1);
-      if (status.size() < 2 || status[0] != 'i' || status[1] != 'i') continue;
-      pkg = line.substr(0, t1);
-      version = line.substr(t1 + 1, t2 - t1 - 1);
-      summary = line.substr(t2 + 1, t3 - t2 - 1);
-    } else {
-      const auto sep = line.find(" - ");
-      if (sep == std::string_view::npos) continue;
-      pkg = line.substr(0, sep);
-      summary = line.substr(sep + 3);
-    }
+    if (!parse_line(line, pkg, version, summary)) continue;
     ++total;
     if (count_only) continue;
     if (contains_ci(pkg, query) || contains_ci(summary, query)) {
       ++matches;
       if (rows < 20 && !preview_truncated) {
         std::string row = safe_text(std::string(pkg).c_str(), 128);
-        if (installed) row += " | " + safe_text(std::string(version).c_str(), 128);
+        if (!version.empty()) row += " | " + safe_text(std::string(version).c_str(), 128);
         row += " | " + safe_text(std::string(summary).c_str(), 200) + "\n";
         if (preview.size() + row.size() > output_limit - 256) {
           preview += "Output limited.\n";
@@ -334,6 +312,54 @@ std::string apt_packages(const std::string& query, bool installed, GCancellable*
   if (!rows) result += "No matches.\n";
   if (matches > 20 || rows == 20) result += "Showing at most 20 matches. Narrow the query to refine results.\n";
   return result;
+}
+#endif
+#if defined(__linux__)
+std::string apt_packages(const std::string& query, bool installed, GCancellable* cancel, const ToolPaths& paths, bool count_only = false) {
+  std::string raw;
+  if (installed) {
+    const char* const argv[] = {paths.dpkg_query.c_str(), "-W", "-f=${Package}\t${Version}\t${binary:Summary}\t${db:Status-Abbrev}\n", nullptr};
+    raw = run_package_command(cancel, argv, "Installed dpkg package database unavailable.");
+  } else {
+    const char* const argv[] = {paths.apt_cache.c_str(), "search", ".", nullptr};
+    raw = run_package_command(cancel, argv, "APT package cache unavailable. Run apt update first.");
+  }
+  return format_package_list(raw, query, installed, count_only,
+      [installed](std::string_view line, std::string_view& pkg, std::string_view& version, std::string_view& summary) {
+        if (installed) {
+          const auto t1 = line.find('\t');
+          const auto t2 = t1 == std::string_view::npos ? std::string_view::npos : line.find('\t', t1 + 1);
+          const auto t3 = t2 == std::string_view::npos ? std::string_view::npos : line.find('\t', t2 + 1);
+          if (t3 == std::string_view::npos) return false;
+          const auto status = line.substr(t3 + 1);
+          if (status.size() < 2 || status[0] != 'i' || status[1] != 'i') return false;
+          pkg = line.substr(0, t1);
+          version = line.substr(t1 + 1, t2 - t1 - 1);
+          summary = line.substr(t2 + 1, t3 - t2 - 1);
+          return true;
+        }
+        const auto sep = line.find(" - ");
+        if (sep == std::string_view::npos) return false;
+        pkg = line.substr(0, sep);
+        summary = line.substr(sep + 3);
+        return true;
+      });
+}
+#elif defined(__FreeBSD__) && !defined(__MidnightBSD__)
+std::string pkg_packages(const std::string& query, bool installed, GCancellable* cancel, const ToolPaths& paths, bool count_only = false) {
+  const char* const argv[] = {paths.pkg.c_str(), installed ? "query" : "rquery", "-a", "%n\t%v\t%c", nullptr};
+  const auto raw = run_package_command(cancel, argv,
+      installed ? "Installed pkg database unavailable." : "Cached pkg repository catalog unavailable. Run pkg update first.");
+  return format_package_list(raw, query, installed, count_only,
+      [](std::string_view line, std::string_view& pkg, std::string_view& version, std::string_view& summary) {
+        const auto t1 = line.find('\t');
+        const auto t2 = t1 == std::string_view::npos ? std::string_view::npos : line.find('\t', t1 + 1);
+        if (t2 == std::string_view::npos) return false;
+        pkg = line.substr(0, t1);
+        version = line.substr(t1 + 1, t2 - t1 - 1);
+        summary = line.substr(t2 + 1);
+        return true;
+      });
 }
 #endif
 std::string web(const Settings& settings, const std::string& query, GCancellable* cancel) {
@@ -459,6 +485,11 @@ std::string tool_definitions(const Settings& s) {
       R"({"query":{"type":"string"},"source":{"type":"string","enum":["installed","available"]}})", R"(["query","source"])");
   add(s.package_queries, "apt_count", "Count all packages exactly in the desktop installed dpkg registry or cached available apt index. Use for how many packages are installed. No query argument. Read-only.",
       R"({"source":{"type":"string","enum":["installed","available"]}})", R"(["source"])");
+#elif defined(__FreeBSD__) && !defined(__MidnightBSD__)
+  add(s.package_queries, "pkg_search", "Search FreeBSD pkg packages by literal name or description text (no wildcards). Returns exact totals and a limited preview. For how many packages, use pkg_count instead. Read-only.",
+      R"({"query":{"type":"string"},"source":{"type":"string","enum":["installed","available"]}})", R"(["query","source"])");
+  add(s.package_queries, "pkg_count", "Count all packages exactly in the desktop installed pkg database or cached available repository catalog. Use for how many packages are installed. No query argument. Read-only.",
+      R"({"source":{"type":"string","enum":["installed","available"]}})", R"(["source"])");
 #else
   add(s.package_queries, "mport_search", "Search mport packages by literal name or description text (no wildcards). Returns exact totals and a limited preview. For how many packages, use mport_count instead. Read-only.",
       R"({"query":{"type":"string"},"source":{"type":"string","enum":["installed","available"]}})", R"(["query","source"])");
@@ -514,6 +545,19 @@ std::string execute_tool(const Settings& s, const std::string& name, const std::
     if (!json_object_has_member(o, "query") || field(o, "query").empty() || field(o, "query") == "*")
       fail("For the total number of packages, use apt_count with source installed or available and no query. apt_search requires literal text, not a wildcard.");
     return apt_packages(query(o), source == "installed", cancel, paths);
+  }
+#elif defined(__FreeBSD__) && !defined(__MidnightBSD__)
+  if (name == "pkg_count" && s.package_queries) {
+    only(o, {"source"}); const auto source = field(o, "source");
+    if (source != "installed" && source != "available") fail("Package source must be installed or available.");
+    return pkg_packages("", source == "installed", cancel, paths, true);
+  }
+  if (name == "pkg_search" && s.package_queries) {
+    only(o, {"query", "source"}); const auto source = field(o, "source");
+    if (source != "installed" && source != "available") fail("Package source must be installed or available.");
+    if (!json_object_has_member(o, "query") || field(o, "query").empty() || field(o, "query") == "*")
+      fail("For the total number of packages, use pkg_count with source installed or available and no query. pkg_search requires literal text, not a wildcard.");
+    return pkg_packages(query(o), source == "installed", cancel, paths);
   }
 #endif
   if (name == "mport_count" && s.package_queries) {
