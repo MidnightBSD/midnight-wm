@@ -3,7 +3,11 @@
 #include "content_size.hpp"
 
 #include <sys/types.h>
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
 #include <libutil.h>
+#else
+#include <cstdio>
+#endif
 #include <atomic>
 #include <limits>
 #include <utility>
@@ -80,10 +84,23 @@ std::string format_content_size(const ContentSizeResult& result) {
   // explicitly so 1024 bytes is always KiB, even with a generous output buffer.
   int scale = 0;
   for (auto value = result.bytes; value >= 1024 && scale < 6; value /= 1024) ++scale;
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
   char buffer[32];
   if (humanize_number(buffer, sizeof(buffer), result.bytes, "B", scale,
                       HN_DECIMAL | HN_IEC_PREFIXES) < 0) return "Size unavailable";
   return std::string(buffer) + (result.partial ? " (partial)" : "");
+#else
+  static constexpr const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
+  char buffer[32];
+  if (scale == 0) {
+    std::snprintf(buffer, sizeof(buffer), "%lld %s", static_cast<long long>(result.bytes), units[0]);
+  } else {
+    double scaled = static_cast<double>(result.bytes);
+    for (int i = 0; i < scale; ++i) scaled /= 1024.0;
+    std::snprintf(buffer, sizeof(buffer), "%.1f %s", scaled, units[scale]);
+  }
+  return std::string(buffer) + (result.partial ? " (partial)" : "");
+#endif
 }
 
 struct ContentSize::Work {

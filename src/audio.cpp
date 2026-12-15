@@ -1,26 +1,31 @@
 #include "audio.hpp"
 
+#if defined(__FreeBSD__) || defined(__MidnightBSD__) || __has_include(<sys/soundcard.h>)
 #include <sys/ioctl.h>
 #include <sys/soundcard.h>
-
-#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+
+#include <algorithm>
 
 namespace midnight {
 namespace {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__) || __has_include(<sys/soundcard.h>)
 constexpr char mixer_path[] = "/dev/mixer";
 
 std::string error(const char* action) {
   return std::string(action) + ": " + std::strerror(errno);
 }
+#endif
 
 int clamp_level(int level) { return std::clamp(level, 0, 100); }
 } // namespace
 
 std::expected<VolumeControl::Levels, std::string> VolumeControl::read_levels() const {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__) || __has_include(<sys/soundcard.h>)
   const int fd = open(mixer_path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return std::unexpected(error("Open mixer"));
 
@@ -46,9 +51,13 @@ std::expected<VolumeControl::Levels, std::string> VolumeControl::read_levels() c
   }
   close(fd);
   return Levels{device, clamp_level(packed & 0xff), clamp_level((packed >> 8) & 0xff)};
+#else
+  return std::unexpected("OSS mixer is not supported on this platform.");
+#endif
 }
 
 std::expected<void, std::string> VolumeControl::write_levels(const Levels& levels) const {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__) || __has_include(<sys/soundcard.h>)
   const int fd = open(mixer_path, O_RDWR | O_CLOEXEC);
   if (fd < 0) return std::unexpected(error("Open mixer"));
   int packed = clamp_level(levels.left) | (clamp_level(levels.right) << 8);
@@ -61,6 +70,10 @@ std::expected<void, std::string> VolumeControl::write_levels(const Levels& level
   }
   close(fd);
   return {};
+#else
+  (void)levels;
+  return std::unexpected("OSS mixer is not supported on this platform.");
+#endif
 }
 
 VolumeState VolumeControl::state(const Levels& levels) {

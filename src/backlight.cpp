@@ -3,24 +3,28 @@
 
 #include "backlight.hpp"
 
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
 #include <sys/ioctl.h>
 #include <sys/backlight.h>
-
-#include <algorithm>
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
+#endif
+
+#include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 namespace midnight {
 namespace {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
 constexpr int max_devices = 8;
 
 std::string error(const char* action) {
   return std::string(action) + ": " + std::strerror(errno);
 }
+#endif
 } // namespace
 
 int next_backlight_level(int current, std::span<const std::uint32_t> levels, bool up, int step) {
@@ -46,6 +50,7 @@ BacklightControl::BacklightControl(std::string device) : device_(std::move(devic
 }
 
 std::expected<int, std::string> BacklightControl::open_device(bool writable) const {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
   const int flags = (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC;
   if (!device_.empty()) {
     const int fd = open(device_.c_str(), flags);
@@ -68,9 +73,14 @@ std::expected<int, std::string> BacklightControl::open_device(bool writable) con
   }
   errno = first_error;
   return std::unexpected(error("Open backlight"));
+#else
+  (void)writable;
+  return std::unexpected("Backlight control is not supported on this platform.");
+#endif
 }
 
 std::expected<int, std::string> BacklightControl::read() const {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
   const auto fd = open_device(false);
   if (!fd) return std::unexpected(fd.error());
   backlight_props props{};
@@ -79,9 +89,13 @@ std::expected<int, std::string> BacklightControl::read() const {
   close(*fd);
   if (!ok) return std::unexpected(message);
   return std::clamp(int(std::min<std::uint32_t>(props.brightness, 100)), 0, 100);
+#else
+  return std::unexpected("Backlight control is not supported on this platform.");
+#endif
 }
 
 std::expected<int, std::string> BacklightControl::adjust(bool up) const {
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
   const auto fd = open_device(true);
   if (!fd) return std::unexpected(fd.error());
   backlight_props props{};
@@ -101,6 +115,10 @@ std::expected<int, std::string> BacklightControl::adjust(bool up) const {
   }
   close(*fd);
   return target;
+#else
+  (void)up;
+  return std::unexpected("Backlight control is not supported on this platform.");
+#endif
 }
 
 } // namespace midnight
