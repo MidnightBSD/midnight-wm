@@ -55,7 +55,10 @@ limits apply automatically; reply space is reduced if necessary.
 Unsupported or unavailable discovery uses the configured size. Answers from a
 reachable server are cached for five minutes per server and model; saving
 settings or refreshing models probes again. The status line reports reply input/output token counts and throughput (tok/s)
-when available, along with the estimated tokens used, the limit, its source, and how tokens were counted. Model architecture maxima are not used as
+when available, along with the estimated tokens used, the limit, its source, and how tokens were counted.
+Choose Stats to open a session statistics window showing per-model reply counts,
+input/output/total tokens, and average tokens per second while the application is running.
+Model architecture maxima are not used as
 runtime allocations. OpenClaw agent targets may not report a backend limit;
 configure the usable capacity after accounting for gateway prompts and tools.
 This setting does not reconfigure the server.
