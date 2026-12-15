@@ -625,6 +625,7 @@ Settings profile_settings(JsonObject* o) {
   else if (s.url == "http://localhost/v1" && s.port == 11434 && !s.authenticate) s.provider = "ollama";
   else if (s.url == "http://localhost/v1" && s.port == 8080 && !s.authenticate) s.provider = "llamacpp";
   else if (s.port == 4000) s.provider = "litellm";
+  else if (s.url == "https://api.openai.com/v1") s.provider = "openai";
   else if (s.url == "https://api.mistral.ai/v1") s.provider = "mistral";
   else if (s.url == "https://generativelanguage.googleapis.com/v1beta/openai") s.provider = "google";
   else s.provider = "custom";
