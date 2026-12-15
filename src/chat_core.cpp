@@ -107,8 +107,9 @@ void validate(const Settings& s) {
     fail("Context must be 2048–131072 tokens; reply must be 128–16384 and at most half the context.");
   if (s.tool_rounds < 1 || s.tool_rounds > 32 || s.tool_calls < 1 || s.tool_calls > 64 || s.request_timeout < 60 || s.request_timeout > 3600)
     fail("Tool rounds must be 1–32, calls 1–64, and request timeout 60–3600 seconds.");
-  if (s.model.size() > 256 || s.token.size() > 4096 || s.url.size() > 2048)
-    fail("Endpoint, model or token is too long.");
+  if (s.model.size() > 256 || s.token.size() > 4096 || s.url.size() > 2048 || s.tls_ca_file.size() > 4096)
+    fail("Endpoint, model, token or TLS CA certificate path is too long.");
+  for (unsigned char c : s.tls_ca_file) if (c < 32 || c == 127) fail("TLS CA certificate path contains invalid control characters.");
   for (unsigned char c : s.token) if (c < 33 || c > 126) fail("Token must contain only visible ASCII characters.");
   if (s.authenticate && s.token.empty()) fail("Enter a bearer token or turn off authentication.");
   (void)endpoint(s);
@@ -147,9 +148,21 @@ std::string transport(const Settings& s, const char* method, const std::string& 
   Object<SoupSession> session{soup_session_new()};
   // Use the chosen host directly, including LAN hosts; do not send credentials through environment proxies.
   g_object_set(session.get(), "timeout", static_cast<guint>(s.request_timeout), "proxy-resolver", nullptr, nullptr);
+  if (!s.tls_ca_file.empty()) {
+    GError* tls_error = nullptr;
+    Object<GTlsDatabase> tls_db{g_tls_file_database_new(s.tls_ca_file.c_str(), &tls_error)};
+    if (!tls_db) check_error(tls_error, "TLS CA certificate failed");
+    soup_session_set_tls_database(session.get(), tls_db.get());
+  }
   Object<SoupMessage> msg{soup_message_new(method, url.c_str())};
   if (!msg) fail("Cannot construct endpoint request.");
   soup_message_set_flags(msg.get(), SOUP_MESSAGE_NO_REDIRECT);
+  if (s.ignore_tls_errors) {
+    g_signal_connect(msg.get(), "accept-certificate",
+        G_CALLBACK(+[](SoupMessage*, GTlsCertificate*, GTlsCertificateFlags, gpointer) -> gboolean {
+          return TRUE;
+        }), nullptr);
+  }
   if (s.authenticate) soup_message_headers_replace(soup_message_get_request_headers(msg.get()), "Authorization", ("Bearer " + s.token).c_str());
   if (!body.empty()) {
     auto* bytes = g_bytes_new(body.data(), body.size());
@@ -307,7 +320,8 @@ constexpr std::size_t calibration_bytes = 16 * 1024;
 std::mutex discovery_mutex;
 std::map<std::string, Discovery> discoveries;
 std::string discovery_key(const Settings& s) {
-  return s.url + '\n' + std::to_string(s.port) + '\n' + s.model + (s.authenticate ? "\nauthenticated" : "");
+  return s.url + '\n' + std::to_string(s.port) + '\n' + s.model + (s.authenticate ? "\nauthenticated" : "") +
+      '\n' + s.tls_ca_file + (s.ignore_tls_errors ? "\ninsecure_tls" : "");
 }
 std::optional<Discovery> cached_discovery(const std::string& key, std::chrono::steady_clock::time_point now) {
   std::lock_guard lock(discovery_mutex);
@@ -555,6 +569,8 @@ Settings profile_settings(JsonObject* o) {
     if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) fail("Invalid tool setting.");
     return static_cast<bool>(json_node_get_boolean(n));
   };
+  if (json_object_has_member(o, "tls_ca_file")) s.tls_ca_file = string(o, "tls_ca_file");
+  s.ignore_tls_errors = flag("ignore_tls_errors");
   s.file_search = flag("file_search"); s.system_information = flag("system_information");
   s.package_queries = flag("package_queries"); s.web_search = flag("web_search");
   if (json_object_has_member(o, "search_provider")) s.search_provider = string(o, "search_provider");
@@ -565,6 +581,7 @@ Settings profile_settings(JsonObject* o) {
 void profile_settings(Builder& b, const Settings& s) {
   b.begin(); b.text("url", s.url); b.text("model", s.model);
   b.text("token", s.authenticate ? s.token : ""); b.boolean("authenticate", s.authenticate);
+  b.text("tls_ca_file", s.tls_ca_file); b.boolean("ignore_tls_errors", s.ignore_tls_errors);
   b.integer("port", s.port); b.integer("context", s.context); b.integer("reply", s.reply);
   b.integer("tool_rounds", s.tool_rounds); b.integer("tool_calls", s.tool_calls); b.integer("request_timeout", s.request_timeout);
   b.boolean("file_search", s.file_search); b.boolean("system_information", s.system_information);
