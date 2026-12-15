@@ -93,7 +93,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if body['model'] == 'fixture-cancel' and body['messages'][0]['content'].startswith('Summarize'):
             time.sleep(1)
         answer = 'Robin enjoys walking by the sea.' if 'Summarize' in body['messages'][0]['content'] else 'Hello Robin.'
-        self.respond(json.dumps({'choices': [{'message': {'role': 'assistant', 'content': answer}}]}).encode())
+        payload = {
+            'choices': [{'message': {'role': 'assistant', 'content': answer}}],
+            'usage': {'prompt_tokens': 120, 'completion_tokens': 30, 'total_tokens': 150},
+        }
+        if body['model'] == 'fixture-timings':
+            payload['timings'] = {'predicted_per_second': 42.5}
+        self.respond(json.dumps(payload).encode())
 
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 thread = threading.Thread(target=server.serve_forever, daemon=True)

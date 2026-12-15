@@ -5,6 +5,7 @@
 #include <gtk/gtk.h>
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -335,9 +336,32 @@ struct Chat {
           auto it = std::find_if(self.threads.begin(), self.threads.end(), [&](const auto& t) { return t.id == job->thread.id; });
           const bool summarized = it != self.threads.end() && job->thread.compacted > it->compacted;
           if (it != self.threads.end()) *it = std::move(job->thread);
-          if (self.persist()) self.message(std::string(job->compacting ? "Context compacted. " : summarized ? "Reply received; older context compacted. " : "Reply received. ") +
-              "Context: " + std::to_string(job->context.used) + " of " + std::to_string(job->context.tokens) + " tokens used, " +
-              job->context.source + "; " + job->context.tokenizer + ".");
+          if (self.persist()) {
+            std::string summary = job->compacting ? "Context compacted."
+                : summarized ? "Reply received; older context compacted." : "Reply received.";
+            if (!job->compacting && (job->context.input_tokens > 0 || job->context.output_tokens > 0 || job->context.tokens_per_second > 0.0)) {
+              summary += " (";
+              bool need_comma = false;
+              if (job->context.input_tokens > 0) {
+                summary += std::to_string(job->context.input_tokens) + " in";
+                need_comma = true;
+              }
+              if (job->context.output_tokens > 0) {
+                if (need_comma) summary += ", ";
+                summary += std::to_string(job->context.output_tokens) + " out";
+                need_comma = true;
+              }
+              if (job->context.tokens_per_second > 0.0) {
+                if (need_comma) summary += ", ";
+                char rate[32];
+                std::snprintf(rate, sizeof(rate), "%.1f tok/s", job->context.tokens_per_second);
+                summary += rate;
+              }
+              summary += ")";
+            }
+            self.message(summary + " Context: " + std::to_string(job->context.used) + " of " + std::to_string(job->context.tokens) + " tokens used, " +
+                job->context.source + "; " + job->context.tokenizer + ".");
+          }
           self.render();
         }
         self.sensitivity();
