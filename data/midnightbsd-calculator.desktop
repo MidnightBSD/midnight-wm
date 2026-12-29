@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MidnightBSD Calculator
+GenericName=Scientific Calculator
+Comment=Perform arithmetic and scientific calculations
+Exec=midnightbsd-calculator
+Icon=accessories-calculator
+Terminal=false
+Categories=Utility;Calculator;
+StartupNotify=true
