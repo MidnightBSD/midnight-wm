@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MidnightBSD Calendar
+GenericName=Calendar
+Comment=View and edit BSD calendar(1) events and reminders
+Exec=midnightbsd-calendar
+Icon=x-office-calendar
+Terminal=false
+Categories=Office;Calendar;
+StartupNotify=true

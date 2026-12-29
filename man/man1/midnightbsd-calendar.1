@@ -1,0 +1,53 @@
+.\" Copyright (c) 2026 Lucas Holt
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 29, 2026
+.Dt MIDNIGHTBSD-CALENDAR 1
+.Os
+.Sh NAME
+.Nm midnightbsd-calendar
+.Nd GTK 3 calendar viewer and editor compatible with calendar(1)
+.Sh SYNOPSIS
+.Nm
+.Op Fl -version
+.Op Fl h | Fl -help
+.Op Fl -display Ns = Ns Ar display
+.Op Ar file
+.Sh DESCRIPTION
+.Nm
+opens the GTK 3 MidnightBSD Calendar window.
+It reads and writes reminder files in the base system
+.Xr calendar 1
+format, defaulting to
+.Pa ~/.calendar/calendar ,
+and supports
+.Ic #include
+directives referencing system calendars in
+.Pa /usr/share/calendar .
+.Pp
+Days with scheduled events are marked on the monthly calendar.
+Select a date to view its events, add or edit personal reminders,
+or toggle included system calendars.
+.Pp
+Options:
+.Bl -tag -width Ds
+.It Fl -version
+Print the version and exit.
+.It Fl h , Fl -help
+Show available GTK options and exit.
+.It Fl -display Ns = Ns Ar display
+Select the X display.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.calendar/calendar
+Default user calendar file.
+.It Pa /usr/share/calendar/
+System calendar files included via
+.Ic #include .
+.El
+.Sh SEE ALSO
+.Xr calendar 1 ,
+.Xr midnight-wm 1 ,
+.Xr midnightbsd-settings 1
+.Sh AUTHORS
+.An Lucas Holt
