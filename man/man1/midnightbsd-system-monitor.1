@@ -1,6 +1,6 @@
 ." Copyright (c) 2026 Lucas Holt
 ." SPDX-License-Identifier: BSD-2-Clause
-.Dd November 8, 2026
+.Dd December 28, 2026
 .Dt MIDNIGHTBSD-SYSTEM-MONITOR 1
 .Os
 .Sh NAME
@@ -10,7 +10,7 @@
 .Nm
 .Sh DESCRIPTION
 .Nm
-opens a GTK 3 window with five tabs.
+opens a GTK 3 window with six tabs.
 Processes lists process IDs, owners, states, CPU use, and resident memory.
 Selecting a process enables End Process, which sends
 .Dv SIGTERM ,
@@ -22,6 +22,11 @@ Process names, mount points, and device strings are shown with control and
 bidirectional formatting characters replaced so a row cannot disguise itself.
 Resources graphs total CPU use, physical memory use, and aggregate network
 receive and transmit rates.
+CPU Cores graphs the use of each logical CPU separately, with its current
+percentage above the graph.
+The graphs wrap to fit the window, up to eight per row, and scroll when they
+do not fit.
+At most 128 logical CPUs are shown.
 File Systems lists mounted file systems with capacity, used space, and
 space available to ordinary users.
 Hardware summarizes the CPU, installed memory, swap allocation and use,
@@ -43,7 +48,7 @@ or powerd++ is running.
 Drive temperatures appear only when the kernel publishes them through sysctl.
 The sensor list is rescanned once a minute and by the Rescan sensors button,
 so sensors from a newly loaded driver appear without restarting.
-Processes, resources, and sensors refresh every two seconds;
+Processes, resources, CPU cores, and sensors refresh every two seconds;
 file systems refresh every ten seconds.
 .Sh SEE ALSO
 .Xr midnight-wm 1 ,
