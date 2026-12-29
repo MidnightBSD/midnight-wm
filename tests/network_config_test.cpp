@@ -20,6 +20,12 @@ int main() {
              !is_valid_interface_name("0em") && !is_valid_interface_name("../em0"), "reject bad interface names")) return 1;
 
   if (!check(is_valid_ipv4("192.168.1.50") && !is_valid_ipv4("999.1.1.1") && !is_valid_ipv4("1.2.3"), "ipv4 validation")) return 1;
+  if (!check(is_valid_ipv6("2001:db8::1") && is_valid_ipv6("::1") &&
+             !is_valid_ipv6("2001:db8:::1") && !is_valid_ipv6("not-an-ip"), "ipv6 validation")) return 1;
+  if (!check(is_valid_ip("192.168.1.1") && is_valid_ip("2620:fe::fe") && !is_valid_ip("bad"), "ip validation")) return 1;
+  if (!check(is_valid_ipv6_prefixlen("64") && is_valid_ipv6_prefixlen("128") &&
+             !is_valid_ipv6_prefixlen("0") && !is_valid_ipv6_prefixlen("129") &&
+             !is_valid_ipv6_prefixlen("64/"), "ipv6 prefixlen validation")) return 1;
   if (!check(is_valid_netmask("255.255.255.0") && is_valid_netmask("255.255.0.0") &&
              !is_valid_netmask("255.0.255.0") && !is_valid_netmask("0.0.0.0"), "netmask validation")) return 1;
   if (!check(is_valid_country_code("US") && is_valid_country_code("") &&

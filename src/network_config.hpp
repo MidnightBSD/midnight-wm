@@ -50,6 +50,9 @@ class WpaSupplicantConfig {
 
 bool is_valid_interface_name(std::string_view name);
 bool is_valid_ipv4(std::string_view address);
+bool is_valid_ipv6(std::string_view address);
+bool is_valid_ip(std::string_view address);
+bool is_valid_ipv6_prefixlen(std::string_view prefix);
 bool is_valid_netmask(std::string_view netmask);
 bool is_valid_country_code(std::string_view code);
 bool is_valid_ssid(std::string_view ssid);

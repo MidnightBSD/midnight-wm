@@ -158,6 +158,23 @@ bool is_valid_ipv4(std::string_view address) {
   return inet_pton(AF_INET, copy.c_str(), &out) == 1;
 }
 
+bool is_valid_ipv6(std::string_view address) {
+  if (address.empty() || address.size() >= INET6_ADDRSTRLEN) return false;
+  std::string copy(address);
+  in6_addr out{};
+  return inet_pton(AF_INET6, copy.c_str(), &out) == 1;
+}
+
+bool is_valid_ip(std::string_view address) {
+  return is_valid_ipv4(address) || is_valid_ipv6(address);
+}
+
+bool is_valid_ipv6_prefixlen(std::string_view prefix) {
+  const int val = parse_int_prefix(prefix, -1);
+  if (val < 1 || val > 128) return false;
+  return std::to_string(val) == prefix;
+}
+
 bool is_valid_netmask(std::string_view netmask) {
   if (!is_valid_ipv4(netmask)) return false;
   std::string copy(netmask);

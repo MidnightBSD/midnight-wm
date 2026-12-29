@@ -227,6 +227,10 @@ class Settings {
   GtkWidget* net_mask_entry_{};
   GtkWidget* net_gw_entry_{};
   GtkWidget* net_dns_entry_{};
+  GtkWidget* net_v6_mode_{};
+  GtkWidget* net_v6_ip_entry_{};
+  GtkWidget* net_v6_prefix_entry_{};
+  GtkWidget* net_v6_gw_entry_{};
   GtkWidget* net_apply_button_{};
   std::vector<midnight::WifiScanResult> net_scan_results_;
   std::string net_wlan_parent_;
@@ -400,6 +404,33 @@ class Settings {
       gtk_entry_set_text(GTK_ENTRY(net_mask_entry_), mask.empty() ? "255.255.255.0" : mask.c_str());
       const char* gw_argv[] = {"/usr/sbin/sysrc", "-n", "defaultrouter", nullptr};
       gtk_entry_set_text(GTK_ENTRY(net_gw_entry_), run_unprivileged_sync(gw_argv).c_str());
+    }
+
+    const std::string key_v6 = "ifconfig_" + iface + "_ipv6";
+    const char* v6_argv[] = {"/usr/sbin/sysrc", "-n", key_v6.c_str(), nullptr};
+    const std::string v6_val = run_unprivileged_sync(v6_argv);
+    if (v6_val.find("accept_rtadv") != std::string::npos) {
+      gtk_combo_box_set_active_id(GTK_COMBO_BOX(net_v6_mode_), "auto");
+    } else if (v6_val.find("inet6 ") != std::string::npos) {
+      gtk_combo_box_set_active_id(GTK_COMBO_BOX(net_v6_mode_), "static");
+      std::istringstream iss(v6_val);
+      std::string tok, addr, pfx;
+      while (iss >> tok) {
+        if (tok == "inet6" && (iss >> addr)) {
+          const auto slash = addr.find('/');
+          if (slash != std::string::npos) {
+            pfx = addr.substr(slash + 1);
+            addr.resize(slash);
+          }
+        } else if (tok == "prefixlen" && (iss >> pfx)) {
+        }
+      }
+      gtk_entry_set_text(GTK_ENTRY(net_v6_ip_entry_), addr.c_str());
+      gtk_entry_set_text(GTK_ENTRY(net_v6_prefix_entry_), pfx.empty() ? "64" : pfx.c_str());
+      const char* v6_gw_argv[] = {"/usr/sbin/sysrc", "-n", "ipv6_defaultrouter", nullptr};
+      gtk_entry_set_text(GTK_ENTRY(net_v6_gw_entry_), run_unprivileged_sync(v6_gw_argv).c_str());
+    } else {
+      gtk_combo_box_set_active_id(GTK_COMBO_BOX(net_v6_mode_), "disabled");
     }
   }
 
@@ -635,26 +666,67 @@ class Settings {
     add(grid, "Default gateway", net_gw_entry_);
 
     net_dns_entry_ = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(net_dns_entry_), "Optional DNS server, e.g. 9.9.9.9");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(net_dns_entry_), "Optional IPv4/IPv6 DNS server, e.g. 9.9.9.9");
     add(grid, "DNS server", net_dns_entry_);
+
+    auto* v6_hdr = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(v6_hdr), "<b>Interface IPv6 Configuration (/etc/rc.conf)</b>");
+    gtk_label_set_xalign(GTK_LABEL(v6_hdr), 0);
+    gtk_grid_attach(GTK_GRID(grid), v6_hdr, 0, row_++, 2, 1);
+
+    net_v6_mode_ = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(net_v6_mode_), "disabled", "Disabled");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(net_v6_mode_), "auto", "Automatic (SLAAC / accept_rtadv)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(net_v6_mode_), "static", "Manual (Static IPv6)");
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(net_v6_mode_), "disabled");
+    add(grid, "IPv6 mode", net_v6_mode_);
+
+    net_v6_ip_entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(net_v6_ip_entry_), "2001:db8::10");
+    add(grid, "IPv6 address", net_v6_ip_entry_);
+
+    net_v6_prefix_entry_ = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(net_v6_prefix_entry_), "64");
+    add(grid, "Prefix length", net_v6_prefix_entry_);
+
+    net_v6_gw_entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(net_v6_gw_entry_), "2001:db8::1");
+    add(grid, "IPv6 gateway", net_v6_gw_entry_);
 
     net_apply_button_ = gtk_button_new_with_label("Apply Network Settings");
     gtk_grid_attach(GTK_GRID(grid), net_apply_button_, 0, row_++, 2, 1);
 
     auto update_static_sensitivity = [this]() {
       const bool is_static = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(net_static_radio_));
+      const char* v6_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(net_v6_mode_));
+      const bool v6_static = v6_id && std::string(v6_id) == "static";
       gtk_widget_set_sensitive(net_ip_entry_, is_static);
       gtk_widget_set_sensitive(net_mask_entry_, is_static);
       gtk_widget_set_sensitive(net_gw_entry_, is_static);
-      gtk_widget_set_sensitive(net_dns_entry_, is_static);
+      gtk_widget_set_sensitive(net_dns_entry_, is_static || v6_static);
+      gtk_widget_set_sensitive(net_v6_ip_entry_, v6_static);
+      gtk_widget_set_sensitive(net_v6_prefix_entry_, v6_static);
+      gtk_widget_set_sensitive(net_v6_gw_entry_, v6_static);
     };
     g_signal_connect(net_dhcp_radio_, "toggled", G_CALLBACK(+[](GtkToggleButton*, gpointer data) {
       auto* self = static_cast<Settings*>(data);
       const bool is_static = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->net_static_radio_));
+      const char* v6_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->net_v6_mode_));
+      const bool v6_static = v6_id && std::string(v6_id) == "static";
       gtk_widget_set_sensitive(self->net_ip_entry_, is_static);
       gtk_widget_set_sensitive(self->net_mask_entry_, is_static);
       gtk_widget_set_sensitive(self->net_gw_entry_, is_static);
-      gtk_widget_set_sensitive(self->net_dns_entry_, is_static);
+      gtk_widget_set_sensitive(self->net_dns_entry_, is_static || v6_static);
+    }), this);
+    g_signal_connect(net_v6_mode_, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const bool is_static = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->net_static_radio_));
+      const char* v6_id = gtk_combo_box_get_active_id(combo);
+      const bool v6_static = v6_id && std::string(v6_id) == "static";
+      gtk_widget_set_sensitive(self->net_v6_ip_entry_, v6_static);
+      gtk_widget_set_sensitive(self->net_v6_prefix_entry_, v6_static);
+      gtk_widget_set_sensitive(self->net_v6_gw_entry_, v6_static);
+      gtk_widget_set_sensitive(self->net_dns_entry_, is_static || v6_static);
     }), this);
 
     g_signal_connect(refresh_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
@@ -724,21 +796,40 @@ class Settings {
       const std::string iface = iface_id;
       const bool is_wifi = iface.rfind("wlan", 0) == 0;
       const bool dhcp = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->net_dhcp_radio_));
+      const char* v6_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->net_v6_mode_));
+      const std::string v6_mode = v6_id ? v6_id : "disabled";
       std::string req = "action=set-interface\ninterface=" + iface +
           "\nis_wifi=" + (is_wifi ? "1" : "0") +
-          "\ndhcp=" + (dhcp ? "1" : "0") + "\n";
+          "\ndhcp=" + (dhcp ? "1" : "0") +
+          "\nipv6_mode=" + v6_mode + "\n";
+      const std::string dns = gtk_entry_get_text(GTK_ENTRY(self->net_dns_entry_));
       if (!dhcp) {
         const std::string ip = gtk_entry_get_text(GTK_ENTRY(self->net_ip_entry_));
         const std::string mask = gtk_entry_get_text(GTK_ENTRY(self->net_mask_entry_));
         const std::string gw = gtk_entry_get_text(GTK_ENTRY(self->net_gw_entry_));
-        const std::string dns = gtk_entry_get_text(GTK_ENTRY(self->net_dns_entry_));
         if (!midnight::is_valid_ipv4(ip)) { self->fail("Invalid IPv4 address."); return; }
         if (!midnight::is_valid_netmask(mask)) { self->fail("Invalid subnet mask."); return; }
         if (!gw.empty() && !midnight::is_valid_ipv4(gw)) { self->fail("Invalid default gateway."); return; }
-        if (!dns.empty() && !midnight::is_valid_ipv4(dns)) { self->fail("Invalid DNS server."); return; }
         req += "ip=" + ip + "\nnetmask=" + mask + "\n";
         if (!gw.empty()) req += "gateway=" + gw + "\n";
-        if (!dns.empty()) req += "dns=" + dns + "\n";
+      }
+      if (v6_mode == "static") {
+        const std::string v6_ip = gtk_entry_get_text(GTK_ENTRY(self->net_v6_ip_entry_));
+        const std::string v6_pfx = gtk_entry_get_text(GTK_ENTRY(self->net_v6_prefix_entry_));
+        const std::string v6_gw = gtk_entry_get_text(GTK_ENTRY(self->net_v6_gw_entry_));
+        if (!midnight::is_valid_ipv6(v6_ip)) { self->fail("Invalid IPv6 address."); return; }
+        if (!v6_pfx.empty() && !midnight::is_valid_ipv6_prefixlen(v6_pfx)) {
+          self->fail("Invalid IPv6 prefix length (must be 1 to 128).");
+          return;
+        }
+        if (!v6_gw.empty() && !midnight::is_valid_ipv6(v6_gw)) { self->fail("Invalid IPv6 gateway."); return; }
+        req += "ipv6_ip=" + v6_ip + "\n";
+        if (!v6_pfx.empty()) req += "ipv6_prefix=" + v6_pfx + "\n";
+        if (!v6_gw.empty()) req += "ipv6_gw=" + v6_gw + "\n";
+      }
+      if ((!dhcp || v6_mode == "static") && !dns.empty()) {
+        if (!midnight::is_valid_ip(dns)) { self->fail("Invalid DNS server (must be IPv4 or IPv6)."); return; }
+        req += "dns=" + dns + "\n";
       }
       gtk_label_set_text(GTK_LABEL(self->status_), ("Applying network configuration for " + iface + "...").c_str());
       self->run_net_helper(std::move(req), [self, iface](bool ok, const std::string&, const std::string& err) {
