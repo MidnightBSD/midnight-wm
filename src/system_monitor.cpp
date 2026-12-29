@@ -481,6 +481,9 @@ struct Monitor {
   GtkWidget* process_menu{};
   GtkWidget *end_button{}, *force_button{};
   Graph cpu, memory, network;
+  GtkWidget *core_flow{}, *core_status{};
+  std::vector<std::unique_ptr<Graph>> core_graphs;
+  static constexpr std::size_t max_cpu_cores = 128;
   guint timer{};
   unsigned tick_count{};
   // Rows are updated in place so sorting and the user's selection survive
@@ -499,11 +502,13 @@ struct Monitor {
   std::optional<midnight::BatteryState> battery_state;
   gint64 battery_read_time{};
   std::array<long, CPUSTATES> previous_cpu{};
+  std::vector<std::array<long, CPUSTATES>> previous_core_cpu;
   bool have_cpu{};
   uint64_t previous_received{}, previous_sent{};
   gint64 previous_network_time{};
 #elif defined(__linux__)
   uint64_t previous_cpu_total{}, previous_cpu_idle{};
+  std::vector<std::pair<uint64_t, uint64_t>> previous_core_cpu;
   bool have_cpu{};
   std::unordered_map<pid_t, uint64_t> previous_proc_ticks;
   uint64_t previous_received{}, previous_sent{};
@@ -793,6 +798,8 @@ struct Monitor {
       self.process_view = nullptr;
       self.process_menu = nullptr;  // attached to the view, destroyed with it
       self.end_button = self.force_button = nullptr;
+      self.core_flow = self.core_status = nullptr;
+      self.core_graphs.clear();
       self.hardware_cpu = self.hardware_ram = self.hardware_swap = self.hardware_os = self.hardware_status = nullptr;
       self.status = nullptr;
       self.sensor_status = nullptr;
@@ -815,6 +822,7 @@ struct Monitor {
     add_graph(resources, memory, "Memory");
     add_graph(resources, network, "Network traffic", true);
     gtk_notebook_append_page(GTK_NOTEBOOK(tabs), resource_scroll, gtk_label_new("Resources"));
+    add_cores_tab(tabs);
 
     auto* mount_view = list_view(mounts, {{"Device", DEVICE}, {"Mount point", MOUNT},
         {"Type", TYPE}, {"Capacity", TOTAL}, {"Used", USED}, {"Available", AVAILABLE}});
@@ -926,6 +934,60 @@ struct Monitor {
     set_hardware_label(hardware_os, "Unavailable");
     gtk_label_set_text(GTK_LABEL(hardware_status), "Drive information unavailable.");
 #endif
+  }
+
+  void add_cores_tab(GtkWidget* tabs) {
+    auto* page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 6);
+    core_status = gtk_label_new("Collecting per-core CPU samples…");
+    gtk_label_set_xalign(GTK_LABEL(core_status), 0);
+    gtk_box_pack_start(GTK_BOX(page), core_status, FALSE, FALSE, 0);
+    core_flow = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(core_flow), GTK_SELECTION_NONE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(core_flow), TRUE);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(core_flow), 6);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(core_flow), 6);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(core_flow), 1);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(core_flow), 8);
+    gtk_widget_set_valign(core_flow, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(page), scroller(core_flow), TRUE, TRUE, 0);
+    gtk_notebook_append_page(GTK_NOTEBOOK(tabs), page, gtk_label_new("CPU Cores"));
+  }
+
+  void update_core_graphs(const std::vector<double>& percentages) {
+    if (!core_flow || !core_status) return;
+    const std::size_t count = std::min(percentages.size(), max_cpu_cores);
+    if (core_graphs.size() != count) {
+      GList* children = gtk_container_get_children(GTK_CONTAINER(core_flow));
+      for (GList* l = children; l; l = l->next)
+        gtk_widget_destroy(GTK_WIDGET(l->data));
+      g_list_free(children);
+      core_graphs.clear();
+      core_graphs.reserve(count);
+      for (std::size_t i = 0; i < count; ++i) {
+        auto graph = std::make_unique<Graph>();
+        auto* frame = gtk_frame_new(std::format("Core {}", i).c_str());
+        auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_container_set_border_width(GTK_CONTAINER(box), 4);
+        gtk_container_add(GTK_CONTAINER(frame), box);
+        graph->label = gtk_label_new("0.0%");
+        gtk_label_set_xalign(GTK_LABEL(graph->label), 0);
+        gtk_box_pack_start(GTK_BOX(box), graph->label, FALSE, FALSE, 0);
+        graph->area = gtk_drawing_area_new();
+        gtk_widget_set_size_request(graph->area, 120, 56);
+        g_signal_connect(graph->area, "draw", G_CALLBACK(Graph::draw), graph.get());
+        gtk_box_pack_start(GTK_BOX(box), graph->area, TRUE, TRUE, 0);
+        gtk_container_add(GTK_CONTAINER(core_flow), frame);
+        core_graphs.push_back(std::move(graph));
+      }
+      gtk_widget_show_all(core_flow);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+      core_graphs[i]->add(percentages[i]);
+      gtk_label_set_text(GTK_LABEL(core_graphs[i]->label), std::format("{:.1f}%", percentages[i]).c_str());
+    }
+    gtk_label_set_text(GTK_LABEL(core_status),
+        std::format("{} logical CPU{} · refresh every 2 seconds", count, count == 1 ? "" : "s").c_str());
   }
 
   static void set_hardware_label(GtkWidget* label, const std::string& value) {
@@ -1106,6 +1168,31 @@ struct Monitor {
       have_cpu = true;
     } else gtk_label_set_text(GTK_LABEL(cpu.label), "CPU data unavailable");
 
+    size_t core_len = 0;
+    if (sysctlbyname("kern.cp_times", nullptr, &core_len, nullptr, 0) == 0 &&
+        core_len >= sizeof(long) * CPUSTATES && core_len % (sizeof(long) * CPUSTATES) == 0) {
+      std::vector<long> flat(core_len / sizeof(long));
+      if (sysctlbyname("kern.cp_times", flat.data(), &core_len, nullptr, 0) == 0) {
+        const std::size_t ncpus = std::min<std::size_t>(core_len / (sizeof(long) * CPUSTATES), max_cpu_cores);
+        std::vector<std::array<long, CPUSTATES>> current_cores(ncpus);
+        std::vector<double> core_percents(ncpus, 0.0);
+        for (std::size_t c = 0; c < ncpus; ++c) {
+          for (std::size_t s = 0; s < CPUSTATES; ++s) current_cores[c][s] = flat[c * CPUSTATES + s];
+          if (previous_core_cpu.size() == ncpus) {
+            uint64_t total = 0;
+            for (std::size_t s = 0; s < CPUSTATES; ++s)
+              if (current_cores[c][s] >= previous_core_cpu[c][s])
+                total += static_cast<uint64_t>(current_cores[c][s] - previous_core_cpu[c][s]);
+            const uint64_t idle = current_cores[c][CP_IDLE] >= previous_core_cpu[c][CP_IDLE] ?
+                static_cast<uint64_t>(current_cores[c][CP_IDLE] - previous_core_cpu[c][CP_IDLE]) : 0;
+            core_percents[c] = total ? 100.0 * static_cast<double>(total - std::min(total, idle)) / static_cast<double>(total) : 0.0;
+          }
+        }
+        previous_core_cpu = std::move(current_cores);
+        update_core_graphs(core_percents);
+      }
+    }
+
     uint64_t physical = 0;
     uint32_t free_pages = 0, inactive_pages = 0, laundry_pages = 0;
     uint32_t page_size = 0;
@@ -1246,26 +1333,53 @@ struct Monitor {
 
   void sample_resources() {
     last_cpu_delta_ = 0;
-    const auto stat_text = read_small_file("/proc/stat", 4096);
+    const auto stat_text = read_small_file("/proc/stat", 65536);
     std::istringstream stat_iss(stat_text);
-    std::string cpu_label;
-    uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
-    if ((stat_iss >> cpu_label >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal) && cpu_label == "cpu") {
+    bool got_total = false;
+    std::vector<std::pair<uint64_t, uint64_t>> current_cores;
+    std::vector<double> core_percents;
+    for (std::string line; std::getline(stat_iss, line);) {
+      if (!line.starts_with("cpu")) break;
+      std::istringstream row_iss(line);
+      std::string cpu_label;
+      uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+      if (!(row_iss >> cpu_label >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal)) continue;
       const uint64_t total = user + nice + sys + idle + iowait + irq + softirq + steal;
       const uint64_t idle_total = idle + iowait;
-      if (have_cpu && total > previous_cpu_total) {
-        const uint64_t delta_total = total - previous_cpu_total;
-        const uint64_t delta_idle = idle_total >= previous_cpu_idle ? idle_total - previous_cpu_idle : 0;
-        last_cpu_delta_ = delta_total;
-        const double percent = 100.0 * static_cast<double>(delta_total - std::min(delta_total, delta_idle)) /
-            static_cast<double>(delta_total);
-        cpu.add(percent);
-        gtk_label_set_text(GTK_LABEL(cpu.label), std::format("CPU usage: {:.1f}%", percent).c_str());
+      if (cpu_label == "cpu") {
+        got_total = true;
+        if (have_cpu && total > previous_cpu_total) {
+          const uint64_t delta_total = total - previous_cpu_total;
+          const uint64_t delta_idle = idle_total >= previous_cpu_idle ? idle_total - previous_cpu_idle : 0;
+          last_cpu_delta_ = delta_total;
+          const double percent = 100.0 * static_cast<double>(delta_total - std::min(delta_total, delta_idle)) /
+              static_cast<double>(delta_total);
+          cpu.add(percent);
+          gtk_label_set_text(GTK_LABEL(cpu.label), std::format("CPU usage: {:.1f}%", percent).c_str());
+        }
+        previous_cpu_total = total;
+        previous_cpu_idle = idle_total;
+        have_cpu = true;
+      } else if (current_cores.size() < max_cpu_cores && cpu_label.size() > 3 &&
+                 std::all_of(cpu_label.begin() + 3, cpu_label.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        const std::size_t idx = current_cores.size();
+        double pct = 0.0;
+        if (idx < previous_core_cpu.size() && total > previous_core_cpu[idx].first) {
+          const uint64_t delta_total = total - previous_core_cpu[idx].first;
+          const uint64_t delta_idle = idle_total >= previous_core_cpu[idx].second ?
+              idle_total - previous_core_cpu[idx].second : 0;
+          pct = 100.0 * static_cast<double>(delta_total - std::min(delta_total, delta_idle)) /
+              static_cast<double>(delta_total);
+        }
+        current_cores.emplace_back(total, idle_total);
+        core_percents.push_back(pct);
       }
-      previous_cpu_total = total;
-      previous_cpu_idle = idle_total;
-      have_cpu = true;
-    } else gtk_label_set_text(GTK_LABEL(cpu.label), "CPU data unavailable");
+    }
+    if (!got_total) gtk_label_set_text(GTK_LABEL(cpu.label), "CPU data unavailable");
+    if (!current_cores.empty()) {
+      previous_core_cpu = std::move(current_cores);
+      update_core_graphs(core_percents);
+    }
 
     const auto meminfo = read_small_file("/proc/meminfo");
     const auto total_mem = parse_meminfo_kb(meminfo, "MemTotal:");
