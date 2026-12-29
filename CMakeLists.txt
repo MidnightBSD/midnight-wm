@@ -77,6 +77,16 @@ add_executable(midnightbsd-search src/search.cpp)
 target_link_libraries(midnightbsd-search PRIVATE PkgConfig::GTK3)
 target_compile_options(midnightbsd-search PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(midnight_calc STATIC src/calc_core.cpp)
+target_include_directories(midnight_calc PUBLIC src)
+target_compile_options(midnight_calc PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(midnightbsd-calculator src/calculator.cpp)
+target_link_libraries(midnightbsd-calculator PRIVATE midnight_calc PkgConfig::GTK3)
+target_compile_options(midnightbsd-calculator PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(midnightbsd-calculator PRIVATE
+  MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
+
 add_executable(midnightbsd-system-monitor src/system_monitor.cpp src/battery.cpp)
 target_link_libraries(midnightbsd-system-monitor PRIVATE PkgConfig::GTK3)
 if(CMAKE_SYSTEM_NAME MATCHES "^(MidnightBSD|FreeBSD)$")
@@ -96,17 +106,17 @@ target_compile_options(midnightbsd-session PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(midnightbsd-session PRIVATE
   MIDNIGHT_WM_VERSION="${PROJECT_VERSION}"
   MIDNIGHT_WM_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnight-wm")
-install(TARGETS midnight-wm midnightbsd-search midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS midnight-wm midnightbsd-search midnightbsd-calculator midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS midnightbsd-net-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
 install(FILES data/org.midnightbsd.workspace.network.policy DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
-install(FILES data/midnightbsd-settings.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/midnightbsd-settings.desktop data/midnightbsd-calculator.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/midnight-wm.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/xsessions)
 install(FILES data/config.ini data/MidnightBSDLogo.svg data/MidnightBSDLogo22x22.png
         DESTINATION ${CMAKE_INSTALL_DATADIR}/midnight-wm)
 install(FILES data/midnight.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)
 install(FILES data/midnightworkspace-portals.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal)
 install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/midnight-wm)
-install(FILES man/man1/midnight-wm.1 man/man1/midnightbsd-settings.1 man/man1/midnightbsd-search.1 man/man1/midnightbsd-system-monitor.1
+install(FILES man/man1/midnight-wm.1 man/man1/midnightbsd-settings.1 man/man1/midnightbsd-search.1 man/man1/midnightbsd-calculator.1 man/man1/midnightbsd-system-monitor.1
               man/man1/midnightbsd-open-folder.1
         DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 
@@ -123,6 +133,9 @@ add_test(NAME x11_timestamp_test COMMAND x11_timestamp_test)
 add_executable(display_text_test tests/display_text_test.cpp)
 target_include_directories(display_text_test PRIVATE src)
 add_test(NAME display_text_test COMMAND display_text_test)
+add_executable(calc_test tests/calc_test.cpp)
+target_link_libraries(calc_test PRIVATE midnight_calc)
+add_test(NAME calc_test COMMAND calc_test)
 if(CMAKE_SYSTEM_NAME MATCHES "^(MidnightBSD|FreeBSD)$")
   add_library(battery_sysctl_fixture SHARED tests/battery_sysctl_fixture.cpp)
   target_link_libraries(battery_sysctl_fixture PRIVATE ${CMAKE_DL_LIBS})

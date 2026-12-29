@@ -1,0 +1,51 @@
+.\" Copyright (c) 2026 Lucas Holt
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 29, 2026
+.Dt MIDNIGHTBSD-CALCULATOR 1
+.Os
+.Sh NAME
+.Nm midnightbsd-calculator
+.Nd scientific calculator for Midnight Workspace
+.Sh SYNOPSIS
+.Nm
+.Op Fl -version
+.Op Fl h | Fl -help
+.Op Fl -display Ns = Ns Ar display
+.Sh DESCRIPTION
+.Nm
+opens the GTK 3 Scientific Calculator window.
+Enter mathematical expressions directly from the keyboard or using the
+on-screen scientific keypad, and press Enter or click
+.Dq =
+to evaluate.
+.Pp
+The calculator supports standard arithmetic
+.Pq Li + , Li - , Li * , Li / , Li % , Li ^ , Li ! ,
+parentheses, constants
+.Pq Li pi , Li e , Li ans ,
+degree and radian angle modes, trigonometric and hyperbolic functions,
+logarithms
+.Pq Li ln , Li log , Li log2 ,
+roots, memory registers
+.Pq Li MC , Li MR , Li M+ , Li M- ,
+and a clickable calculation history.
+.Pp
+Options:
+.Bl -tag -width Ds
+.It Fl -version
+Print the version and exit.
+.It Fl h , Fl -help
+Show available GTK options and exit.
+.It Fl -display Ns = Ns Ar display
+Select the X display.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev DISPLAY , XAUTHORITY
+Select and authenticate to the X server.
+.El
+.Sh SEE ALSO
+.Xr midnight-wm 1 ,
+.Xr midnightbsd-settings 1
+.Sh AUTHORS
+.An Lucas Holt
