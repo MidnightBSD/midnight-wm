@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 #include "config.hpp"
+#include "display_text.hpp"
+#include "network.hpp"
+#include "network_config.hpp"
 #include "session.hpp"
 #include "application_session.hpp"
 #include "application_defaults.hpp"
 #include "startup_applications.hpp"
 
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 #include <glib/gstdio.h>
 
@@ -16,6 +20,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -25,6 +30,9 @@
 #endif
 #ifndef MIDNIGHT_WM_BACKGROUND_DIR
 #define MIDNIGHT_WM_BACKGROUND_DIR "/usr/local/share/backgrounds/midnightbsd"
+#endif
+#ifndef MIDNIGHT_WM_NET_HELPER
+#define MIDNIGHT_WM_NET_HELPER "/usr/local/libexec/midnightbsd-net-helper"
 #endif
 
 namespace {
@@ -118,6 +126,9 @@ class Settings {
     auto* shortcuts = page(notebook, "Keyboard shortcuts");
     row_ = 0;
     shortcut_page(shortcuts);
+    auto* network = page(notebook, "Network");
+    row_ = 0;
+    network_page(network);
     auto* session = page(notebook, "Session");
     row_ = 0;
     checkbox(session, "_Restore folders at login", "Session", "restore_folders", false);
@@ -176,6 +187,7 @@ class Settings {
     }
     gtk_widget_show_all(window_);
   }
+  ~Settings() { *alive_ = false; }
 
  private:
   std::filesystem::path path_;
@@ -198,6 +210,552 @@ class Settings {
   GtkWidget* startup_command_{};
   std::array<GtkWidget*, static_cast<std::size_t>(midnight::ShortcutAction::count)> shortcut_entries_{};
   std::array<bool, static_cast<std::size_t>(midnight::ShortcutAction::count)> shortcut_changed_{};
+
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  midnight::NetworkMonitor net_monitor_;
+  GtkWidget* net_status_label_{};
+  GtkWidget* net_spinner_{};
+  GtkWidget* net_wifi_iface_{};
+  GtkWidget* net_scan_button_{};
+  GtkWidget* net_connect_button_{};
+  GtkWidget* net_forget_button_{};
+  GtkWidget* net_wifi_list_{};
+  GtkWidget* net_iface_combo_{};
+  GtkWidget* net_dhcp_radio_{};
+  GtkWidget* net_static_radio_{};
+  GtkWidget* net_ip_entry_{};
+  GtkWidget* net_mask_entry_{};
+  GtkWidget* net_gw_entry_{};
+  GtkWidget* net_dns_entry_{};
+  GtkWidget* net_apply_button_{};
+  std::vector<midnight::WifiScanResult> net_scan_results_;
+  std::string net_wlan_parent_;
+  bool net_busy_{false};
+
+  static std::string run_unprivileged_sync(const char* const* argv) {
+    GError* error = nullptr;
+    gchar* stdout_buf = nullptr;
+    gint exit_status = 0;
+    if (!g_spawn_sync(nullptr, const_cast<gchar**>(argv), nullptr,
+            static_cast<GSpawnFlags>(G_SPAWN_STDERR_TO_DEV_NULL), nullptr, nullptr,
+            &stdout_buf, nullptr, &exit_status, &error)) {
+      if (error) g_error_free(error);
+      return {};
+    }
+    std::string out = stdout_buf ? stdout_buf : "";
+    g_free(stdout_buf);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+  }
+
+  void set_net_busy(bool busy) {
+    net_busy_ = busy;
+    if (net_spinner_) {
+      if (busy) gtk_spinner_start(GTK_SPINNER(net_spinner_));
+      else gtk_spinner_stop(GTK_SPINNER(net_spinner_));
+    }
+    if (net_scan_button_) gtk_widget_set_sensitive(net_scan_button_, !busy);
+    if (net_connect_button_) gtk_widget_set_sensitive(net_connect_button_, !busy);
+    if (net_forget_button_) gtk_widget_set_sensitive(net_forget_button_, !busy);
+    if (net_apply_button_) gtk_widget_set_sensitive(net_apply_button_, !busy);
+  }
+
+  void run_net_helper(const std::string& input,
+      std::function<void(bool ok, const std::string& out, const std::string& err)> callback) {
+    if (net_busy_) return;
+    gchar* pkexec = g_find_program_in_path("pkexec");
+    if (!pkexec) {
+      fail("Polkit (pkexec) was not found. Install polkit to manage network settings.");
+      return;
+    }
+    GError* error = nullptr;
+    const gchar* argv[] = {pkexec, MIDNIGHT_WM_NET_HELPER, nullptr};
+    auto* proc = g_subprocess_newv(argv,
+        static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
+            G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE),
+        &error);
+    g_free(pkexec);
+    if (!proc) {
+      fail(error ? error->message : "Could not launch network helper");
+      g_clear_error(&error);
+      return;
+    }
+
+    set_net_busy(true);
+    struct AsyncState {
+      Settings* self;
+      std::shared_ptr<bool> alive;
+      std::function<void(bool, const std::string&, const std::string&)> cb;
+    };
+    auto* state = new AsyncState{this, alive_, std::move(callback)};
+    g_subprocess_communicate_utf8_async(proc, input.c_str(), nullptr,
+        +[](GObject* source, GAsyncResult* res, gpointer data) {
+          std::unique_ptr<AsyncState> st(static_cast<AsyncState*>(data));
+          auto* sub = G_SUBPROCESS(source);
+          gchar* stdout_buf = nullptr;
+          gchar* stderr_buf = nullptr;
+          GError* err = nullptr;
+          const gboolean comm_ok = g_subprocess_communicate_utf8_finish(
+              sub, res, &stdout_buf, &stderr_buf, &err);
+          const bool exited_ok = comm_ok && g_subprocess_get_successful(sub);
+          const std::string out = stdout_buf ? stdout_buf : "";
+          std::string err_msg = stderr_buf ? stderr_buf : "";
+          if (!comm_ok && err) err_msg = err->message;
+          g_free(stdout_buf);
+          g_free(stderr_buf);
+          g_clear_error(&err);
+          g_object_unref(sub);
+          if (!*st->alive) return;
+          st->self->set_net_busy(false);
+          st->cb(exited_ok, out, err_msg);
+        },
+        state);
+  }
+
+  void refresh_network_status() {
+    net_monitor_.poll(true, true);
+    const auto& st = net_monitor_.state();
+    std::string summary;
+    if (!st.error.empty()) {
+      summary = "Network status unavailable: " + st.error;
+    } else if (st.interfaces.empty()) {
+      summary = "No active network interfaces.";
+    } else {
+      for (const auto& iface : st.interfaces) {
+        if (!summary.empty()) summary += '\n';
+        summary += midnight::sanitize_display_text(iface.name) + ": ";
+        if (iface.kind == midnight::NetworkKind::wifi) {
+          summary += "Wi-Fi";
+          if (!iface.ssid.empty()) summary += " (" + midnight::sanitize_display_text(iface.ssid) + ")";
+          if (!iface.standard.empty()) summary += " · " + iface.standard;
+        } else if (iface.kind == midnight::NetworkKind::wired) {
+          summary += "Wired";
+        } else {
+          summary += "Connected";
+        }
+        if (!iface.addresses.empty()) {
+          summary += " · " + midnight::sanitize_display_text(iface.addresses.front());
+        }
+      }
+    }
+    gtk_label_set_text(GTK_LABEL(net_status_label_), summary.c_str());
+
+    const gchar* prev_iface = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(net_iface_combo_));
+    const std::string prev_str = prev_iface ? prev_iface : "";
+    g_free(const_cast<gchar*>(prev_iface));
+
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(net_iface_combo_));
+    const char* ifconfig_argv[] = {"/sbin/ifconfig", "-l", nullptr};
+    std::istringstream ifaces_stream(run_unprivileged_sync(ifconfig_argv));
+    std::string token;
+    std::vector<std::string> all_ifaces;
+    while (ifaces_stream >> token) {
+      if (token == "lo0" || token.rfind("lo", 0) == 0) continue;
+      if (!midnight::is_valid_interface_name(token)) continue;
+      all_ifaces.push_back(token);
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(net_iface_combo_), token.c_str(), token.c_str());
+    }
+    if (!prev_str.empty() && std::ranges::find(all_ifaces, prev_str) != all_ifaces.end()) {
+      gtk_combo_box_set_active_id(GTK_COMBO_BOX(net_iface_combo_), prev_str.c_str());
+    } else if (!all_ifaces.empty()) {
+      gtk_combo_box_set_active(GTK_COMBO_BOX(net_iface_combo_), 0);
+    }
+
+    const char* wlan_sysctl[] = {"/sbin/sysctl", "-n", "net.wlan.devices", nullptr};
+    const auto devs = midnight::parse_wlan_devices(run_unprivileged_sync(wlan_sysctl));
+    net_wlan_parent_ = devs.empty() ? "" : devs.front();
+
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(net_wifi_iface_));
+    bool has_wlan = false;
+    for (const auto& name : all_ifaces) {
+      if (name.rfind("wlan", 0) == 0) {
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(net_wifi_iface_), name.c_str(), name.c_str());
+        has_wlan = true;
+      }
+    }
+    if (!has_wlan && !net_wlan_parent_.empty()) {
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(net_wifi_iface_), "wlan0",
+          ("wlan0 (via " + net_wlan_parent_ + ")").c_str());
+    }
+    if (has_wlan || !net_wlan_parent_.empty()) {
+      gtk_combo_box_set_active(GTK_COMBO_BOX(net_wifi_iface_), 0);
+    }
+  }
+
+  void load_interface_rc_conf(const std::string& iface) {
+    if (!midnight::is_valid_interface_name(iface)) return;
+    const std::string key = "ifconfig_" + iface;
+    const char* argv[] = {"/usr/sbin/sysrc", "-n", key.c_str(), nullptr};
+    const std::string val = run_unprivileged_sync(argv);
+    const bool is_static = val.find("inet ") != std::string::npos && val.find("DHCP") == std::string::npos;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(is_static ? net_static_radio_ : net_dhcp_radio_), TRUE);
+    if (is_static) {
+      std::istringstream iss(val);
+      std::string tok, ip, mask;
+      while (iss >> tok) {
+        if (tok == "inet" && (iss >> ip)) {}
+        else if (tok == "netmask" && (iss >> mask)) {}
+      }
+      gtk_entry_set_text(GTK_ENTRY(net_ip_entry_), ip.c_str());
+      gtk_entry_set_text(GTK_ENTRY(net_mask_entry_), mask.empty() ? "255.255.255.0" : mask.c_str());
+      const char* gw_argv[] = {"/usr/sbin/sysrc", "-n", "defaultrouter", nullptr};
+      gtk_entry_set_text(GTK_ENTRY(net_gw_entry_), run_unprivileged_sync(gw_argv).c_str());
+    }
+  }
+
+  void populate_wifi_scan_results(const std::string& output) {
+    auto* children = gtk_container_get_children(GTK_CONTAINER(net_wifi_list_));
+    for (auto* item = children; item; item = item->next) gtk_widget_destroy(GTK_WIDGET(item->data));
+    g_list_free(children);
+    net_scan_results_.clear();
+
+    std::istringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+      if (line.empty()) continue;
+      midnight::WifiScanResult r;
+      std::istringstream fields(line);
+      std::string field;
+      while (std::getline(fields, field, '\t')) {
+        const auto eq = field.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = field.substr(0, eq);
+        const std::string v = field.substr(eq + 1);
+        if (k == "ssid_hex") {
+          if (auto dec = midnight::hex_decode(v)) r.ssid = *dec;
+        } else if (k == "bssid") {
+          r.bssid = v;
+        } else if (k == "channel") {
+          r.channel = std::atoi(v.c_str());
+        } else if (k == "signal") {
+          r.signal_dbm = std::atoi(v.c_str());
+        } else if (k == "security") {
+          if (v == "WPA2") r.security = midnight::WifiSecurity::wpa2;
+          else if (v == "WPA") r.security = midnight::WifiSecurity::wpa;
+          else if (v == "WEP") r.security = midnight::WifiSecurity::wep;
+          else r.security = midnight::WifiSecurity::open;
+        }
+      }
+      if (!r.ssid.empty()) net_scan_results_.push_back(std::move(r));
+    }
+
+    if (net_scan_results_.empty()) {
+      auto* empty = gtk_label_new("No Wi-Fi networks found. Click Scan to search.");
+      gtk_label_set_xalign(GTK_LABEL(empty), 0);
+      gtk_list_box_insert(GTK_LIST_BOX(net_wifi_list_), empty, -1);
+      gtk_widget_show_all(net_wifi_list_);
+      return;
+    }
+
+    for (std::size_t i = 0; i < net_scan_results_.size(); ++i) {
+      const auto& r = net_scan_results_[i];
+      const char* sec = "Open";
+      switch (r.security) {
+        case midnight::WifiSecurity::wpa2: sec = "WPA2"; break;
+        case midnight::WifiSecurity::wpa: sec = "WPA"; break;
+        case midnight::WifiSecurity::wep: sec = "WEP"; break;
+        case midnight::WifiSecurity::open: sec = "Open"; break;
+      }
+      auto* row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+      gtk_container_set_border_width(GTK_CONTAINER(row_box), 4);
+      auto* ssid_lbl = gtk_label_new(midnight::sanitize_display_text(r.ssid).c_str());
+      gtk_label_set_xalign(GTK_LABEL(ssid_lbl), 0);
+      gtk_label_set_ellipsize(GTK_LABEL(ssid_lbl), PANGO_ELLIPSIZE_END);
+      const std::string meta = std::string(sec) + " · Ch " + std::to_string(r.channel) +
+          " · " + std::to_string(r.signal_dbm) + " dBm";
+      auto* meta_lbl = gtk_label_new(meta.c_str());
+      gtk_box_pack_start(GTK_BOX(row_box), ssid_lbl, TRUE, TRUE, 0);
+      gtk_box_pack_start(GTK_BOX(row_box), meta_lbl, FALSE, FALSE, 0);
+      auto* row = gtk_list_box_row_new();
+      gtk_container_add(GTK_CONTAINER(row), row_box);
+      g_object_set_data(G_OBJECT(row), "scan-index", GINT_TO_POINTER(static_cast<int>(i)));
+      gtk_list_box_insert(GTK_LIST_BOX(net_wifi_list_), row, -1);
+    }
+    gtk_widget_show_all(net_wifi_list_);
+  }
+
+  void prompt_connect_wifi(const midnight::WifiScanResult* selected) {
+    const char* iface_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(net_wifi_iface_));
+    if (!iface_id || !*iface_id) {
+      fail("No wireless interface available.");
+      return;
+    }
+    const std::string iface = iface_id;
+    auto* dialog = gtk_dialog_new_with_buttons(
+        selected ? "Connect to Wi-Fi" : "Connect to Hidden Wi-Fi",
+        GTK_WINDOW(window_), GTK_DIALOG_MODAL,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Connect", GTK_RESPONSE_ACCEPT, nullptr);
+    auto* area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    auto* grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 12);
+    gtk_container_add(GTK_CONTAINER(area), grid);
+
+    auto* ssid_entry = gtk_entry_new();
+    if (selected) {
+      gtk_entry_set_text(GTK_ENTRY(ssid_entry), selected->ssid.c_str());
+      gtk_editable_set_editable(GTK_EDITABLE(ssid_entry), FALSE);
+    }
+    auto* pass_entry = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(pass_entry), FALSE);
+    auto* show_pass = gtk_check_button_new_with_label("Show passphrase");
+    g_signal_connect(show_pass, "toggled", G_CALLBACK(+[](GtkToggleButton* b, gpointer e) {
+      gtk_entry_set_visibility(GTK_ENTRY(e), gtk_toggle_button_get_active(b));
+    }), pass_entry);
+    auto* open_check = gtk_check_button_new_with_label("Open network (no passphrase)");
+    if (selected && selected->security == midnight::WifiSecurity::open) {
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(open_check), TRUE);
+      gtk_widget_set_sensitive(pass_entry, FALSE);
+    }
+    g_signal_connect(open_check, "toggled", G_CALLBACK(+[](GtkToggleButton* b, gpointer e) {
+      gtk_widget_set_sensitive(GTK_WIDGET(e), !gtk_toggle_button_get_active(b));
+    }), pass_entry);
+    auto* hidden_check = gtk_check_button_new_with_label("Hidden network (scan_ssid=1)");
+    if (!selected) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(hidden_check), TRUE);
+
+    int r = 0;
+    auto add_row = [&](const char* label, GtkWidget* w) {
+      auto* l = gtk_label_new(label);
+      gtk_label_set_xalign(GTK_LABEL(l), 0);
+      gtk_widget_set_hexpand(w, TRUE);
+      gtk_grid_attach(GTK_GRID(grid), l, 0, r, 1, 1);
+      gtk_grid_attach(GTK_GRID(grid), w, 1, r++, 1, 1);
+    };
+    add_row("Network (SSID)", ssid_entry);
+    add_row("Passphrase", pass_entry);
+    gtk_grid_attach(GTK_GRID(grid), show_pass, 1, r++, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), open_check, 0, r++, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), hidden_check, 0, r++, 2, 1);
+    gtk_widget_show_all(dialog);
+
+    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    const std::string ssid = gtk_entry_get_text(GTK_ENTRY(ssid_entry));
+    const std::string psk = gtk_entry_get_text(GTK_ENTRY(pass_entry));
+    const bool is_open = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(open_check));
+    const bool is_hidden = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(hidden_check));
+    gtk_widget_destroy(dialog);
+    if (response != GTK_RESPONSE_ACCEPT) return;
+
+    if (!midnight::is_valid_ssid(ssid)) {
+      fail("Invalid SSID (must be 1 to 32 bytes without line breaks).");
+      return;
+    }
+    if (!is_open && !midnight::is_valid_wpa_psk(psk)) {
+      fail("Passphrase must be 8 to 63 printable ASCII characters.");
+      return;
+    }
+
+    std::string req = "action=connect-wifi\ninterface=" + iface +
+        "\nssid_hex=" + midnight::hex_encode(ssid) +
+        "\nopen=" + (is_open ? "1" : "0") +
+        "\nhidden=" + (is_hidden ? "1" : "0") + "\n";
+    if (!is_open) req += "psk_hex=" + midnight::hex_encode(psk) + "\n";
+    if (!net_wlan_parent_.empty()) req += "parent=" + net_wlan_parent_ + "\n";
+
+    gtk_label_set_text(GTK_LABEL(status_), ("Connecting to " + midnight::sanitize_display_text(ssid) + "...").c_str());
+    run_net_helper(std::move(req), [this, ssid](bool ok, const std::string&, const std::string& err) {
+      if (!ok) {
+        fail("Could not connect to Wi-Fi:\n" + (err.empty() ? "Authorization or network command failed." : err));
+        gtk_label_set_text(GTK_LABEL(status_), "Wi-Fi connection failed.");
+        return;
+      }
+      refresh_network_status();
+      gtk_label_set_text(GTK_LABEL(status_),
+          ("Connected to " + midnight::sanitize_display_text(ssid) + " and saved to /etc/wpa_supplicant.conf.").c_str());
+    });
+  }
+
+  void network_page(GtkWidget* grid) {
+    auto* top_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    auto* refresh_btn = gtk_button_new_with_label("Refresh status");
+    net_spinner_ = gtk_spinner_new();
+    gtk_box_pack_start(GTK_BOX(top_bar), refresh_btn, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(top_bar), net_spinner_, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), top_bar, 0, row_++, 2, 1);
+
+    net_status_label_ = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(net_status_label_), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(net_status_label_), TRUE);
+    gtk_grid_attach(GTK_GRID(grid), net_status_label_, 0, row_++, 2, 1);
+
+    auto* wifi_hdr = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(wifi_hdr), "<b>Wi-Fi Networks</b>");
+    gtk_label_set_xalign(GTK_LABEL(wifi_hdr), 0);
+    gtk_grid_attach(GTK_GRID(grid), wifi_hdr, 0, row_++, 2, 1);
+
+    net_wifi_iface_ = gtk_combo_box_text_new();
+    add(grid, "Wireless interface", net_wifi_iface_);
+
+    auto* wifi_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    net_scan_button_ = gtk_button_new_with_label("Scan");
+    net_connect_button_ = gtk_button_new_with_label("Connect…");
+    auto* hidden_btn = gtk_button_new_with_label("Hidden…");
+    net_forget_button_ = gtk_button_new_with_label("Forget");
+    gtk_box_pack_start(GTK_BOX(wifi_btns), net_scan_button_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), net_connect_button_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), hidden_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(wifi_btns), net_forget_button_, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), wifi_btns, 0, row_++, 2, 1);
+
+    auto* wifi_scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(wifi_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(wifi_scroll, -1, 140);
+    net_wifi_list_ = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(net_wifi_list_), GTK_SELECTION_SINGLE);
+    gtk_container_add(GTK_CONTAINER(wifi_scroll), net_wifi_list_);
+    gtk_grid_attach(GTK_GRID(grid), wifi_scroll, 0, row_++, 2, 1);
+
+    auto* ip_hdr = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(ip_hdr), "<b>Interface IPv4 Configuration (/etc/rc.conf)</b>");
+    gtk_label_set_xalign(GTK_LABEL(ip_hdr), 0);
+    gtk_grid_attach(GTK_GRID(grid), ip_hdr, 0, row_++, 2, 1);
+
+    net_iface_combo_ = gtk_combo_box_text_new();
+    add(grid, "Interface", net_iface_combo_);
+
+    auto* mode_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    net_dhcp_radio_ = gtk_radio_button_new_with_label(nullptr, "Automatic (DHCP)");
+    net_static_radio_ = gtk_radio_button_new_with_label_from_widget(
+        GTK_RADIO_BUTTON(net_dhcp_radio_), "Manual (Static)");
+    gtk_box_pack_start(GTK_BOX(mode_box), net_dhcp_radio_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(mode_box), net_static_radio_, FALSE, FALSE, 0);
+    add(grid, "IPv4 mode", mode_box);
+
+    net_ip_entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(net_ip_entry_), "192.168.1.50");
+    add(grid, "IPv4 address", net_ip_entry_);
+
+    net_mask_entry_ = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(net_mask_entry_), "255.255.255.0");
+    add(grid, "Subnet mask", net_mask_entry_);
+
+    net_gw_entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(net_gw_entry_), "192.168.1.1");
+    add(grid, "Default gateway", net_gw_entry_);
+
+    net_dns_entry_ = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(net_dns_entry_), "Optional DNS server, e.g. 9.9.9.9");
+    add(grid, "DNS server", net_dns_entry_);
+
+    net_apply_button_ = gtk_button_new_with_label("Apply Network Settings");
+    gtk_grid_attach(GTK_GRID(grid), net_apply_button_, 0, row_++, 2, 1);
+
+    auto update_static_sensitivity = [this]() {
+      const bool is_static = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(net_static_radio_));
+      gtk_widget_set_sensitive(net_ip_entry_, is_static);
+      gtk_widget_set_sensitive(net_mask_entry_, is_static);
+      gtk_widget_set_sensitive(net_gw_entry_, is_static);
+      gtk_widget_set_sensitive(net_dns_entry_, is_static);
+    };
+    g_signal_connect(net_dhcp_radio_, "toggled", G_CALLBACK(+[](GtkToggleButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const bool is_static = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->net_static_radio_));
+      gtk_widget_set_sensitive(self->net_ip_entry_, is_static);
+      gtk_widget_set_sensitive(self->net_mask_entry_, is_static);
+      gtk_widget_set_sensitive(self->net_gw_entry_, is_static);
+      gtk_widget_set_sensitive(self->net_dns_entry_, is_static);
+    }), this);
+
+    g_signal_connect(refresh_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      static_cast<Settings*>(data)->refresh_network_status();
+    }), this);
+
+    g_signal_connect(net_iface_combo_, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const char* id = gtk_combo_box_get_active_id(combo);
+      if (id && *id) self->load_interface_rc_conf(id);
+    }), this);
+
+    g_signal_connect(net_scan_button_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const char* iface = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->net_wifi_iface_));
+      if (!iface || !*iface) { self->fail("No wireless interface found."); return; }
+      gtk_label_set_text(GTK_LABEL(self->status_), "Scanning for Wi-Fi networks...");
+      self->run_net_helper("action=scan\ninterface=" + std::string(iface) + "\n",
+          [self](bool ok, const std::string& out, const std::string& err) {
+            if (!ok) {
+              self->fail("Wi-Fi scan failed:\n" + (err.empty() ? "Authorization or scan failed." : err));
+              gtk_label_set_text(GTK_LABEL(self->status_), "Wi-Fi scan failed.");
+              return;
+            }
+            self->populate_wifi_scan_results(out);
+            gtk_label_set_text(GTK_LABEL(self->status_), "Wi-Fi scan complete.");
+          });
+    }), this);
+
+    g_signal_connect(net_connect_button_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(self->net_wifi_list_));
+      if (!row) { self->fail("Select a Wi-Fi network from the list first, or click Hidden…"); return; }
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "scan-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= self->net_scan_results_.size()) return;
+      self->prompt_connect_wifi(&self->net_scan_results_[static_cast<std::size_t>(idx)]);
+    }), this);
+
+    g_signal_connect(hidden_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      static_cast<Settings*>(data)->prompt_connect_wifi(nullptr);
+    }), this);
+
+    g_signal_connect(net_forget_button_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(self->net_wifi_list_));
+      if (!row) { self->fail("Select a Wi-Fi network to forget."); return; }
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "scan-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= self->net_scan_results_.size()) return;
+      const std::string ssid = self->net_scan_results_[static_cast<std::size_t>(idx)].ssid;
+      const char* iface = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->net_wifi_iface_));
+      std::string req = "action=forget-wifi\nssid_hex=" + midnight::hex_encode(ssid) + "\n";
+      if (iface && *iface) req += "interface=" + std::string(iface) + "\n";
+      self->run_net_helper(std::move(req), [self, ssid](bool ok, const std::string&, const std::string& err) {
+        if (!ok) {
+          self->fail("Could not forget network:\n" + err);
+          return;
+        }
+        gtk_label_set_text(GTK_LABEL(self->status_),
+            ("Removed " + midnight::sanitize_display_text(ssid) + " from /etc/wpa_supplicant.conf.").c_str());
+      });
+    }), this);
+
+    g_signal_connect(net_apply_button_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const char* iface_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->net_iface_combo_));
+      if (!iface_id || !*iface_id) { self->fail("No network interface selected."); return; }
+      const std::string iface = iface_id;
+      const bool is_wifi = iface.rfind("wlan", 0) == 0;
+      const bool dhcp = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->net_dhcp_radio_));
+      std::string req = "action=set-interface\ninterface=" + iface +
+          "\nis_wifi=" + (is_wifi ? "1" : "0") +
+          "\ndhcp=" + (dhcp ? "1" : "0") + "\n";
+      if (!dhcp) {
+        const std::string ip = gtk_entry_get_text(GTK_ENTRY(self->net_ip_entry_));
+        const std::string mask = gtk_entry_get_text(GTK_ENTRY(self->net_mask_entry_));
+        const std::string gw = gtk_entry_get_text(GTK_ENTRY(self->net_gw_entry_));
+        const std::string dns = gtk_entry_get_text(GTK_ENTRY(self->net_dns_entry_));
+        if (!midnight::is_valid_ipv4(ip)) { self->fail("Invalid IPv4 address."); return; }
+        if (!midnight::is_valid_netmask(mask)) { self->fail("Invalid subnet mask."); return; }
+        if (!gw.empty() && !midnight::is_valid_ipv4(gw)) { self->fail("Invalid default gateway."); return; }
+        if (!dns.empty() && !midnight::is_valid_ipv4(dns)) { self->fail("Invalid DNS server."); return; }
+        req += "ip=" + ip + "\nnetmask=" + mask + "\n";
+        if (!gw.empty()) req += "gateway=" + gw + "\n";
+        if (!dns.empty()) req += "dns=" + dns + "\n";
+      }
+      gtk_label_set_text(GTK_LABEL(self->status_), ("Applying network configuration for " + iface + "...").c_str());
+      self->run_net_helper(std::move(req), [self, iface](bool ok, const std::string&, const std::string& err) {
+        if (!ok) {
+          self->fail("Could not apply network settings:\n" + (err.empty() ? "Authorization or netif failed." : err));
+          gtk_label_set_text(GTK_LABEL(self->status_), "Network configuration failed.");
+          return;
+        }
+        self->refresh_network_status();
+        gtk_label_set_text(GTK_LABEL(self->status_), ("Network settings applied to " + iface + ".").c_str());
+      });
+    }), this);
+
+    refresh_network_status();
+    update_static_sensitivity();
+    populate_wifi_scan_results("");
+  }
 
   void shortcut_page(GtkWidget* grid) {
     auto* help = gtk_label_new("Type a shortcut such as Ctrl+Alt+Left or Super+D. Use None to disable it. Changes apply to the running desktop after Apply.");
