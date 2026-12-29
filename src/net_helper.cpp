@@ -338,6 +338,7 @@ std::expected<void, std::string> handle_set_interface(const std::map<std::string
   const bool is_wifi = req.contains("is_wifi") && req.at("is_wifi") == "1";
   const bool dhcp = !req.contains("dhcp") || req.at("dhcp") != "0";
   const std::string prefix = is_wifi ? "WPA " : "";
+  const std::string ipv6_mode = req.contains("ipv6_mode") ? req.at("ipv6_mode") : "disabled";
 
   if (dhcp) {
     if (auto r = run_checked("/usr/sbin/sysrc", {"ifconfig_" + iface + "=" + prefix + "DHCP"}); !r) return r;
@@ -350,8 +351,8 @@ std::expected<void, std::string> handle_set_interface(const std::map<std::string
     if (ip_it == req.end() || !midnight::is_valid_ipv4(ip_it->second)) return std::unexpected("Invalid IPv4 address");
     if (mask_it == req.end() || !midnight::is_valid_netmask(mask_it->second)) return std::unexpected("Invalid netmask");
     if (gw_it != req.end() && !gw_it->second.empty() && !midnight::is_valid_ipv4(gw_it->second))
-      return std::unexpected("Invalid gateway address");
-    if (dns_it != req.end() && !dns_it->second.empty() && !midnight::is_valid_ipv4(dns_it->second))
+      return std::unexpected("Invalid IPv4 gateway address");
+    if (dns_it != req.end() && !dns_it->second.empty() && !midnight::is_valid_ip(dns_it->second))
       return std::unexpected("Invalid DNS server address");
 
     if (auto r = run_checked("/usr/sbin/sysrc",
@@ -367,8 +368,47 @@ std::expected<void, std::string> handle_set_interface(const std::map<std::string
     }
   }
 
+  if (ipv6_mode == "disabled") {
+    (void)run_program("/usr/sbin/sysrc", {"-x", "ifconfig_" + iface + "_ipv6"});
+    (void)run_program("/usr/sbin/sysrc", {"-x", "ipv6_defaultrouter"});
+  } else if (ipv6_mode == "auto") {
+    if (auto r = run_checked("/usr/sbin/sysrc", {"ifconfig_" + iface + "_ipv6=inet6 accept_rtadv"}); !r) return r;
+    (void)run_program("/usr/sbin/sysrc", {"-x", "ipv6_defaultrouter"});
+  } else if (ipv6_mode == "static") {
+    const auto v6_it = req.find("ipv6_ip");
+    const auto v6_pfx_it = req.find("ipv6_prefix");
+    const auto v6_gw_it = req.find("ipv6_gw");
+    const auto dns_it = req.find("dns");
+    if (v6_it == req.end() || !midnight::is_valid_ipv6(v6_it->second))
+      return std::unexpected("Invalid IPv6 address");
+    const std::string pfx = (v6_pfx_it != req.end() && !v6_pfx_it->second.empty()) ? v6_pfx_it->second : "64";
+    if (!midnight::is_valid_ipv6_prefixlen(pfx))
+      return std::unexpected("Invalid IPv6 prefix length (1-128)");
+    if (v6_gw_it != req.end() && !v6_gw_it->second.empty() && !midnight::is_valid_ipv6(v6_gw_it->second))
+      return std::unexpected("Invalid IPv6 gateway address");
+    if (dns_it != req.end() && !dns_it->second.empty() && !midnight::is_valid_ip(dns_it->second))
+      return std::unexpected("Invalid DNS server address");
+
+    if (auto r = run_checked("/usr/sbin/sysrc",
+            {"ifconfig_" + iface + "_ipv6=inet6 " + v6_it->second + " prefixlen " + pfx});
+        !r)
+      return r;
+    if (v6_gw_it != req.end() && !v6_gw_it->second.empty()) {
+      if (auto r = run_checked("/usr/sbin/sysrc", {"ipv6_defaultrouter=" + v6_gw_it->second}); !r) return r;
+    } else {
+      (void)run_program("/usr/sbin/sysrc", {"-x", "ipv6_defaultrouter"});
+    }
+    if (dhcp && dns_it != req.end() && !dns_it->second.empty()) {
+      const std::string resolv = "nameserver " + dns_it->second + "\n";
+      if (auto wr = write_atomic_file(kResolvConfPath, resolv, 0644); !wr) return wr;
+    }
+  } else {
+    return std::unexpected("Invalid IPv6 mode");
+  }
+
   if (auto r = run_checked("/usr/sbin/service", {"netif", "restart", iface}); !r) return r;
-  if (!dhcp) (void)run_program("/usr/sbin/service", {"routing", "restart"});
+  if (ipv6_mode == "auto") (void)run_program("/usr/sbin/rtsol", {iface});
+  if (!dhcp || ipv6_mode == "static") (void)run_program("/usr/sbin/service", {"routing", "restart"});
   return {};
 }
 
