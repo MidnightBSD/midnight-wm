@@ -18,6 +18,7 @@ class DesktopServices {
   void refresh(const ThemeConfig& theme);
   void tick();
   [[nodiscard]] std::size_t inhibitor_count() const;
+  [[nodiscard]] bool screen_locked() const;
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
