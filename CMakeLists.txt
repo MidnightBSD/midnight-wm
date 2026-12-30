@@ -117,6 +117,9 @@ if(POPPLER_FOUND)
   target_compile_options(midnightbsd-preview PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_definitions(midnightbsd-preview PRIVATE
     MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
+  install(TARGETS midnightbsd-preview RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES data/midnightbsd-preview.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+  install(FILES man/man1/midnightbsd-preview.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 endif()
 
 pkg_check_modules(GSTREAMER IMPORTED_TARGET gstreamer-1.0 gstreamer-video-1.0)
@@ -130,6 +133,9 @@ if(GSTREAMER_FOUND)
   target_compile_options(midnightbsd-player PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_definitions(midnightbsd-player PRIVATE
     MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
+  install(TARGETS midnightbsd-player RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES data/midnightbsd-player.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+  install(FILES man/man1/midnightbsd-player.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 endif()
 
 add_executable(midnightbsd-system-monitor src/system_monitor.cpp src/battery.cpp)

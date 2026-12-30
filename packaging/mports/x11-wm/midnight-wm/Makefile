@@ -15,7 +15,10 @@ LIB_DEPENDS=	libsoup-3.0.so:devel/libsoup3 \
 		libxcb-icccm.so:x11/xcb-util-wm \
 		libxcb-keysyms.so:x11/xcb-util-keysyms \
 		libgarcon-1.so:sysutils/garcon \
-		libsqlite3.so:databases/sqlite3
+		libsqlite3.so:databases/sqlite3 \
+		libpoppler-glib.so:graphics/poppler-glib \
+		libgstreamer-1.0.so:multimedia/gstreamer1 \
+		libgstvideo-1.0.so:multimedia/gstreamer1-plugins
 BUILD_RUN_DEPENDS=	dbus-run-session:devel/dbus
 TEST_DEPENDS=	Xvfb:x11-servers/xorg-server@xvfb \
 		Xorg:x11-servers/xorg-server@xorg \
@@ -26,6 +29,7 @@ TEST_DEPENDS=	Xvfb:x11-servers/xorg-server@xvfb \
 		xprop:x11/xprop \
 		xwininfo:x11/xwininfo
 RUN_DEPENDS=	picom:x11-wm/picom \
+		pkexec:sysutils/polkit \
 		${LOCALBASE}/libexec/gvfsd-trash:filesystems/gvfs \
 		${LOCALBASE}/libexec/xdg-desktop-portal:deskutils/xdg-desktop-portal \
 		${LOCALBASE}/libexec/xdg-desktop-portal-gtk:x11/xdg-desktop-portal-gtk \
