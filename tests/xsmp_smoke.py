@@ -42,9 +42,12 @@ def child(args):
     with socket.socket(socket.AF_UNIX) as peer:
         peer.connect(address)
         order = b'l' if sys.byteorder == 'little' else b'B'
-        peer.sendall(b'\0\0' + order + b'\0' * 5)
-        peer.sendall(bytes([0, 1, 1, 1]) + struct.pack('=I', 8192))
         disconnected = threading.Event()
+        try:
+            peer.sendall(b'\0\0' + order + b'\0' * 5)
+            peer.sendall(bytes([0, 1, 1, 1]) + struct.pack('=I', 8192))
+        except OSError:
+            disconnected.set()
         def trickle():
             for _ in range(40):
                 try:
