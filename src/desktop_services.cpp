@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Lucas Holt. All rights reserved.
 #include "desktop_services.hpp"
 #include "screensaver.hpp"
+#ifdef MIDNIGHT_HAVE_PORTAL_MEDIA
+#include "portal_screencast.hpp"
+#endif
 #include <gio/gio.h>
 #include <xcb/screensaver.h>
 #include <algorithm>
@@ -47,9 +50,18 @@ struct DesktopServices::Impl {
     ~Pulse() { if (process) g_object_unref(process); }
   };
   std::shared_ptr<Pulse> pulse;
+  ScreenShareRegistry* share_registry{};
+  ShareSourceProvider share_sources;
+  std::string consent_program;
+#ifdef MIDNIGHT_HAVE_PORTAL_MEDIA
+  std::unique_ptr<PortalMediaBackend> portal_media;
+#endif
   Impl(xcb_connection_t* connection, const ThemeConfig& value) : xcb(connection), theme(value) {}
   ~Impl() {
     if (pulse && !pulse->done) g_subprocess_force_exit(pulse->process);
+#ifdef MIDNIGHT_HAVE_PORTAL_MEDIA
+    if (portal_media) portal_media->unregister_objects();
+#endif
     suspend(false);
     if (settings_owner) g_bus_unown_name(settings_owner);
     if (idle_owner) g_bus_unown_name(idle_owner);
@@ -163,6 +175,18 @@ struct DesktopServices::Impl {
     settings_object = g_dbus_connection_register_object(bus, settings_path, info->interfaces[0], &vtable, this, nullptr, nullptr);
     idle_object = g_dbus_connection_register_object(bus, "/org/freedesktop/ScreenSaver", info->interfaces[1], &vtable, this, nullptr, nullptr);
     idle_alias = g_dbus_connection_register_object(bus, "/ScreenSaver", info->interfaces[1], &vtable, this, nullptr, nullptr);
+#ifdef MIDNIGHT_HAVE_PORTAL_MEDIA
+    if (settings_object && share_registry && share_sources && !consent_program.empty()) {
+      portal_media = std::make_unique<PortalMediaBackend>(
+          bus, xcb, share_registry,
+          [src = share_sources]() -> PortalSources {
+            auto q = src();
+            return PortalSources{std::move(q.monitors), std::move(q.windows)};
+          },
+          consent_program);
+      portal_media->register_objects();
+    }
+#endif
     if (settings_object) settings_owner = g_bus_own_name_on_connection(bus, settings_name, G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE, nullptr, nullptr, this, nullptr);
     if (idle_object && idle_alias) idle_owner = g_bus_own_name_on_connection(bus, idle_name, G_BUS_NAME_OWNER_FLAGS_DO_NOT_QUEUE,
       [](GDBusConnection*, const gchar*, gpointer data) { static_cast<Impl*>(data)->owns_idle = true; },
@@ -240,6 +264,11 @@ struct DesktopServices::Impl {
 };
 DesktopServices::DesktopServices(xcb_connection_t* connection, const ThemeConfig& theme) : impl_(std::make_unique<Impl>(connection, theme)) {}
 DesktopServices::~DesktopServices() = default;
+void DesktopServices::set_screen_share(ScreenShareRegistry* registry, ShareSourceProvider provider, std::string consent_program) {
+  impl_->share_registry = registry;
+  impl_->share_sources = std::move(provider);
+  impl_->consent_program = std::move(consent_program);
+}
 bool DesktopServices::initialize() { return impl_->initialize(); }
 void DesktopServices::tick() { impl_->tick(); }
 std::size_t DesktopServices::inhibitor_count() const { return impl_->inhibitors.size(); }
