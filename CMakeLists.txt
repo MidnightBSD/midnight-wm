@@ -26,7 +26,7 @@ pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET
   xcb xcb-icccm xcb-keysyms xcb-xfixes xcb-randr xcb-xinerama xcb-sync xcb-screensaver cairo-xcb pangocairo
   gio-2.0 gio-unix-2.0 gdk-pixbuf-2.0 garcon-1 sqlite3)
 
-add_library(midnight_core src/folder_view.cpp src/content_size.cpp src/store.cpp src/model.cpp src/config.cpp src/shortcuts.cpp src/session.cpp src/private_state.cpp src/session_bus.cpp src/application_session.cpp src/application_checkpoint.cpp src/session_windows.cpp src/application_restore.cpp src/audio.cpp src/backlight.cpp src/battery.cpp src/application_defaults.cpp src/startup_applications.cpp src/network.cpp src/network_config.cpp src/bluetooth.cpp src/wallpaper.cpp
+add_library(midnight_core src/folder_view.cpp src/content_size.cpp src/store.cpp src/model.cpp src/config.cpp src/shortcuts.cpp src/session.cpp src/private_state.cpp src/session_bus.cpp src/application_session.cpp src/application_checkpoint.cpp src/session_windows.cpp src/application_restore.cpp src/audio.cpp src/audio_mixer.cpp src/backlight.cpp src/battery.cpp src/application_defaults.cpp src/startup_applications.cpp src/network.cpp src/network_config.cpp src/bluetooth.cpp src/bluetooth_config.cpp src/wallpaper.cpp
   src/session_reaper.cpp
   src/desktop_launcher.cpp src/thumbnail.cpp src/recent_files.cpp
   src/startup_notification.cpp src/browser_launcher.cpp src/terminal_launcher.cpp src/task_icon.cpp)
@@ -60,11 +60,16 @@ target_compile_options(midnightbsd-settings PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(midnightbsd-settings PRIVATE
   MIDNIGHT_WM_VERSION="${PROJECT_VERSION}"
   MIDNIGHT_WM_BACKGROUND_DIR="${CMAKE_INSTALL_FULL_DATADIR}/backgrounds/midnightbsd"
-  MIDNIGHT_WM_NET_HELPER="${CMAKE_INSTALL_FULL_LIBEXECDIR}/midnightbsd-net-helper")
+  MIDNIGHT_WM_NET_HELPER="${CMAKE_INSTALL_FULL_LIBEXECDIR}/midnightbsd-net-helper"
+  MIDNIGHT_WM_DEVICE_HELPER="${CMAKE_INSTALL_FULL_LIBEXECDIR}/midnightbsd-device-helper")
 
 add_executable(midnightbsd-net-helper src/net_helper.cpp src/network_config.cpp)
 target_include_directories(midnightbsd-net-helper PRIVATE src)
 target_compile_options(midnightbsd-net-helper PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(midnightbsd-device-helper src/device_helper.cpp src/bluetooth_config.cpp src/network_config.cpp)
+target_include_directories(midnightbsd-device-helper PRIVATE src)
+target_compile_options(midnightbsd-device-helper PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(midnight_core PRIVATE
   MIDNIGHT_WM_BACKGROUND_DIR="${CMAKE_INSTALL_FULL_DATADIR}/backgrounds/midnightbsd")
 target_compile_definitions(midnight-wm PRIVATE
@@ -117,8 +122,8 @@ target_compile_definitions(midnightbsd-session PRIVATE
   MIDNIGHT_WM_VERSION="${PROJECT_VERSION}"
   MIDNIGHT_WM_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnight-wm")
 install(TARGETS midnight-wm midnightbsd-search midnightbsd-calculator midnightbsd-calendar midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(TARGETS midnightbsd-net-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
-install(FILES data/org.midnightbsd.workspace.network.policy DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
+install(TARGETS midnightbsd-net-helper midnightbsd-device-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+install(FILES data/org.midnightbsd.workspace.network.policy data/org.midnightbsd.workspace.devices.policy DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
 install(FILES data/midnightbsd-settings.desktop data/midnightbsd-calculator.desktop data/midnightbsd-calendar.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/midnight-wm.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/xsessions)
 install(FILES data/config.ini data/MidnightBSDLogo.svg data/MidnightBSDLogo22x22.png
@@ -210,6 +215,9 @@ add_test(NAME network_test COMMAND network_test)
 add_executable(network_config_test tests/network_config_test.cpp src/network_config.cpp)
 target_include_directories(network_config_test PRIVATE src)
 add_test(NAME network_config_test COMMAND network_config_test)
+add_executable(sound_bluetooth_test tests/sound_bluetooth_test.cpp src/audio_mixer.cpp src/bluetooth_config.cpp)
+target_include_directories(sound_bluetooth_test PRIVATE src)
+add_test(NAME sound_bluetooth_test COMMAND sound_bluetooth_test)
 add_executable(session_test tests/session_test.cpp)
 target_link_libraries(session_test PRIVATE midnight_core)
 add_test(NAME session_test COMMAND session_test)

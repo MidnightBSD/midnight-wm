@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include "audio_mixer.hpp"
+#include "bluetooth.hpp"
+#include "bluetooth_config.hpp"
 #include "config.hpp"
 #include "display_text.hpp"
 #include "network.hpp"
@@ -33,6 +36,9 @@
 #endif
 #ifndef MIDNIGHT_WM_NET_HELPER
 #define MIDNIGHT_WM_NET_HELPER "/usr/local/libexec/midnightbsd-net-helper"
+#endif
+#ifndef MIDNIGHT_WM_DEVICE_HELPER
+#define MIDNIGHT_WM_DEVICE_HELPER "/usr/local/libexec/midnightbsd-device-helper"
 #endif
 
 namespace {
@@ -129,6 +135,16 @@ class Settings {
     auto* network = page(notebook, "Network");
     row_ = 0;
     network_page(network);
+    auto* sound = page(notebook, "Sound");
+    row_ = 0;
+    sound_page(sound);
+    const char* bt_argv[] = {"/usr/sbin/hccontrol", "-N", "read_node_list", nullptr};
+    const auto bt_adapters = midnight::BluetoothMonitor::adapters(run_unprivileged_sync(bt_argv));
+    if (!bt_adapters.empty()) {
+      auto* bt = page(notebook, "Bluetooth");
+      row_ = 0;
+      bluetooth_page(bt, bt_adapters);
+    }
     auto* session = page(notebook, "Session");
     row_ = 0;
     checkbox(session, "_Restore folders at login", "Session", "restore_folders", false);
@@ -236,6 +252,25 @@ class Settings {
   std::string net_wlan_parent_;
   bool net_busy_{false};
 
+  GtkWidget* snd_device_combo_{};
+  GtkWidget* snd_rec_combo_{};
+  GtkWidget* snd_channels_box_{};
+  GtkWidget* snd_apply_btn_{};
+  int snd_current_unit_{-1};
+  bool snd_reloading_{false};
+
+  GtkWidget* bt_adapter_combo_{};
+  GtkWidget* bt_spinner_{};
+  GtkWidget* bt_scan_btn_{};
+  GtkWidget* bt_paired_btn_{};
+  GtkWidget* bt_pair_btn_{};
+  GtkWidget* bt_connect_btn_{};
+  GtkWidget* bt_disconnect_btn_{};
+  GtkWidget* bt_forget_btn_{};
+  GtkWidget* bt_list_{};
+  std::vector<midnight::BluetoothScanEntry> bt_entries_;
+  bool bt_busy_{false};
+
   static std::string run_unprivileged_sync(const char* const* argv) {
     GError* error = nullptr;
     gchar* stdout_buf = nullptr;
@@ -264,34 +299,34 @@ class Settings {
     if (net_apply_button_) gtk_widget_set_sensitive(net_apply_button_, !busy);
   }
 
-  void run_net_helper(const std::string& input,
-      std::function<void(bool ok, const std::string& out, const std::string& err)> callback) {
-    if (net_busy_) return;
+  void run_helper(const char* helper_path, const std::string& input,
+      std::function<void(bool ok, const std::string& out, const std::string& err)> callback,
+      std::function<void(bool)> set_busy) {
     gchar* pkexec = g_find_program_in_path("pkexec");
     if (!pkexec) {
-      fail("Polkit (pkexec) was not found. Install polkit to manage network settings.");
+      fail("Polkit (pkexec) was not found. Install polkit to perform privileged system changes.");
       return;
     }
     GError* error = nullptr;
-    const gchar* argv[] = {pkexec, MIDNIGHT_WM_NET_HELPER, nullptr};
+    const gchar* argv[] = {pkexec, helper_path, nullptr};
     auto* proc = g_subprocess_newv(argv,
         static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDIN_PIPE |
             G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE),
         &error);
     g_free(pkexec);
     if (!proc) {
-      fail(error ? error->message : "Could not launch network helper");
+      fail(error ? error->message : "Could not launch privileged helper");
       g_clear_error(&error);
       return;
     }
 
-    set_net_busy(true);
+    set_busy(true);
     struct AsyncState {
-      Settings* self;
       std::shared_ptr<bool> alive;
       std::function<void(bool, const std::string&, const std::string&)> cb;
+      std::function<void(bool)> busy_fn;
     };
-    auto* state = new AsyncState{this, alive_, std::move(callback)};
+    auto* state = new AsyncState{alive_, std::move(callback), std::move(set_busy)};
     g_subprocess_communicate_utf8_async(proc, input.c_str(), nullptr,
         +[](GObject* source, GAsyncResult* res, gpointer data) {
           std::unique_ptr<AsyncState> st(static_cast<AsyncState*>(data));
@@ -310,10 +345,35 @@ class Settings {
           g_clear_error(&err);
           g_object_unref(sub);
           if (!*st->alive) return;
-          st->self->set_net_busy(false);
+          st->busy_fn(false);
           st->cb(exited_ok, out, err_msg);
         },
         state);
+  }
+
+  void run_net_helper(const std::string& input,
+      std::function<void(bool ok, const std::string& out, const std::string& err)> callback) {
+    if (net_busy_) return;
+    run_helper(MIDNIGHT_WM_NET_HELPER, input, std::move(callback),
+        [this](bool b) { set_net_busy(b); });
+  }
+
+  void set_bt_busy(bool busy) {
+    bt_busy_ = busy;
+    if (bt_spinner_) {
+      if (busy) gtk_spinner_start(GTK_SPINNER(bt_spinner_));
+      else gtk_spinner_stop(GTK_SPINNER(bt_spinner_));
+    }
+    for (auto* w : {bt_scan_btn_, bt_paired_btn_, bt_pair_btn_, bt_connect_btn_, bt_disconnect_btn_, bt_forget_btn_}) {
+      if (w) gtk_widget_set_sensitive(w, !busy);
+    }
+  }
+
+  void run_device_helper(const std::string& input,
+      std::function<void(bool ok, const std::string& out, const std::string& err)> callback) {
+    if (bt_busy_) return;
+    run_helper(MIDNIGHT_WM_DEVICE_HELPER, input, std::move(callback),
+        [this](bool b) { set_bt_busy(b); });
   }
 
   void refresh_network_status() {
@@ -846,6 +906,383 @@ class Settings {
     refresh_network_status();
     update_static_sensitivity();
     populate_wifi_scan_results("");
+  }
+
+  void refresh_sound_mixer(int unit) {
+    snd_reloading_ = true;
+    snd_current_unit_ = unit;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(snd_rec_combo_));
+    auto* children = gtk_container_get_children(GTK_CONTAINER(snd_channels_box_));
+    for (auto* p = children; p; p = p->next) gtk_widget_destroy(GTK_WIDGET(p->data));
+    g_list_free(children);
+
+    auto channels = midnight::read_mixer_channels(unit);
+    if (!channels) {
+      auto* err = gtk_label_new(channels.error().c_str());
+      gtk_label_set_xalign(GTK_LABEL(err), 0);
+      gtk_box_pack_start(GTK_BOX(snd_channels_box_), err, FALSE, FALSE, 0);
+      gtk_widget_set_sensitive(snd_rec_combo_, FALSE);
+      gtk_widget_show_all(snd_channels_box_);
+      snd_reloading_ = false;
+      return;
+    }
+
+    std::string active_rec_id;
+    for (const auto& ch : *channels) {
+      if (ch.is_rec_source) {
+        const std::string id = std::to_string(ch.id);
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd_rec_combo_), id.c_str(),
+            (ch.label + " (" + ch.name + ")").c_str());
+        if (ch.is_active_rec && active_rec_id.empty()) active_rec_id = id;
+      }
+
+      auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+      auto* lbl = gtk_label_new((ch.label + " (" + ch.name + ")").c_str());
+      gtk_label_set_xalign(GTK_LABEL(lbl), 0);
+      gtk_widget_set_size_request(lbl, 170, -1);
+
+      auto* scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
+      gtk_scale_set_digits(GTK_SCALE(scale), 0);
+      gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
+      gtk_range_set_value(GTK_RANGE(scale), (ch.left + ch.right) / 2.0);
+      gtk_widget_set_hexpand(scale, TRUE);
+
+      g_object_set_data(G_OBJECT(scale), "mixer-channel", GINT_TO_POINTER(ch.id));
+      g_signal_connect(scale, "value-changed", G_CALLBACK(+[](GtkRange* range, gpointer data) {
+        auto* self = static_cast<Settings*>(data);
+        if (self->snd_reloading_) return;
+        const int ch_id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(range), "mixer-channel"));
+        const int val = static_cast<int>(std::lround(gtk_range_get_value(range)));
+        if (auto r = midnight::set_mixer_channel_level(ch_id, val, val, self->snd_current_unit_); !r) {
+          gtk_label_set_text(GTK_LABEL(self->status_), r.error().c_str());
+        }
+      }), this);
+
+      gtk_box_pack_start(GTK_BOX(row), lbl, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(row), scale, TRUE, TRUE, 0);
+      gtk_box_pack_start(GTK_BOX(snd_channels_box_), row, FALSE, FALSE, 0);
+    }
+
+    if (!active_rec_id.empty()) {
+      gtk_combo_box_set_active_id(GTK_COMBO_BOX(snd_rec_combo_), active_rec_id.c_str());
+      gtk_widget_set_sensitive(snd_rec_combo_, TRUE);
+    } else {
+      gtk_widget_set_sensitive(snd_rec_combo_, FALSE);
+    }
+    gtk_widget_show_all(snd_channels_box_);
+    snd_reloading_ = false;
+  }
+
+  void refresh_sound_devices() {
+    snd_reloading_ = true;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(snd_device_combo_));
+    auto devs = midnight::list_pcm_devices();
+    int default_unit = -1;
+    if (devs && !devs->empty()) {
+      for (const auto& d : *devs) {
+        std::string label = midnight::sanitize_display_text(d.name + ": " + d.description);
+        if (d.is_default) {
+          label += " [default]";
+          default_unit = d.unit;
+        }
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd_device_combo_),
+            std::to_string(d.unit).c_str(), label.c_str());
+      }
+      if (default_unit >= 0) {
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(snd_device_combo_), std::to_string(default_unit).c_str());
+      } else {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(snd_device_combo_), 0);
+        default_unit = devs->front().unit;
+      }
+      gtk_widget_set_sensitive(snd_apply_btn_, devs->size() > 1);
+    } else {
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd_device_combo_), "-1", "Default OSS mixer (/dev/mixer)");
+      gtk_combo_box_set_active(GTK_COMBO_BOX(snd_device_combo_), 0);
+      gtk_widget_set_sensitive(snd_apply_btn_, FALSE);
+    }
+    snd_reloading_ = false;
+    refresh_sound_mixer(default_unit);
+  }
+
+  void sound_page(GtkWidget* grid) {
+    auto* help = gtk_label_new("Select the default OSS audio device, recording input source, and mixer channel levels.");
+    gtk_label_set_line_wrap(GTK_LABEL(help), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(help), 0);
+    gtk_grid_attach(GTK_GRID(grid), help, 0, row_++, 2, 1);
+
+    snd_device_combo_ = gtk_combo_box_text_new();
+    add(grid, "Audio device", snd_device_combo_);
+
+    auto* dev_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    snd_apply_btn_ = gtk_button_new_with_label("Set as system default");
+    auto* snd_refresh_btn = gtk_button_new_with_label("Refresh");
+    gtk_box_pack_start(GTK_BOX(dev_btns), snd_apply_btn_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dev_btns), snd_refresh_btn, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), dev_btns, 0, row_++, 2, 1);
+
+    snd_rec_combo_ = gtk_combo_box_text_new();
+    add(grid, "Input / recording source", snd_rec_combo_);
+
+    auto* mix_hdr = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(mix_hdr), "<b>Mixer Channels</b>");
+    gtk_label_set_xalign(GTK_LABEL(mix_hdr), 0);
+    gtk_grid_attach(GTK_GRID(grid), mix_hdr, 0, row_++, 2, 1);
+
+    snd_channels_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_hexpand(snd_channels_box_, TRUE);
+    gtk_grid_attach(GTK_GRID(grid), snd_channels_box_, 0, row_++, 2, 1);
+
+    g_signal_connect(snd_refresh_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      static_cast<Settings*>(data)->refresh_sound_devices();
+    }), this);
+
+    g_signal_connect(snd_device_combo_, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      if (self->snd_reloading_) return;
+      const char* id = gtk_combo_box_get_active_id(combo);
+      if (id && *id) self->refresh_sound_mixer(std::atoi(id));
+    }), this);
+
+    g_signal_connect(snd_rec_combo_, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      if (self->snd_reloading_) return;
+      const char* id = gtk_combo_box_get_active_id(combo);
+      if (!id || !*id) return;
+      if (auto r = midnight::set_mixer_recording_source(std::atoi(id), self->snd_current_unit_); !r) {
+        self->fail("Could not switch recording source: " + r.error());
+      } else {
+        gtk_label_set_text(GTK_LABEL(self->status_), "Recording input source updated.");
+      }
+    }), this);
+
+    g_signal_connect(snd_apply_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const char* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->snd_device_combo_));
+      if (!id || !*id || std::atoi(id) < 0) return;
+      const std::string unit = id;
+      gtk_label_set_text(GTK_LABEL(self->status_), ("Setting default audio unit to pcm" + unit + "...").c_str());
+      self->run_helper(MIDNIGHT_WM_DEVICE_HELPER, "action=set-sound-unit\nunit=" + unit + "\n",
+          [self, unit](bool ok, const std::string&, const std::string& err) {
+            if (!ok) {
+              self->fail("Could not set default sound device:\n" + err);
+              return;
+            }
+            self->refresh_sound_devices();
+            gtk_label_set_text(GTK_LABEL(self->status_),
+                ("Default audio device set to pcm" + unit + " and saved to /etc/sysctl.conf.").c_str());
+          },
+          [self](bool busy) {
+            gtk_widget_set_sensitive(self->snd_apply_btn_, !busy);
+          });
+    }), this);
+
+    refresh_sound_devices();
+  }
+
+  void populate_bt_list(const std::string& output, const char* tag) {
+    auto* children = gtk_container_get_children(GTK_CONTAINER(bt_list_));
+    for (auto* p = children; p; p = p->next) gtk_widget_destroy(GTK_WIDGET(p->data));
+    g_list_free(children);
+    bt_entries_.clear();
+
+    std::istringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+      if (line.empty()) continue;
+      midnight::BluetoothScanEntry entry;
+      std::istringstream fields(line);
+      std::string field;
+      while (std::getline(fields, field, '\t')) {
+        const auto eq = field.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = field.substr(0, eq);
+        const std::string v = field.substr(eq + 1);
+        if (k == "addr") entry.bd_addr = v;
+        else if (k == "name_hex") {
+          if (auto dec = midnight::hex_decode(v)) entry.name = *dec;
+        }
+      }
+      if (midnight::is_valid_bd_addr(entry.bd_addr)) bt_entries_.push_back(std::move(entry));
+    }
+
+    if (bt_entries_.empty()) {
+      auto* empty = gtk_label_new("No Bluetooth devices found. Click Scan or Load Paired.");
+      gtk_label_set_xalign(GTK_LABEL(empty), 0);
+      gtk_list_box_insert(GTK_LIST_BOX(bt_list_), empty, -1);
+      gtk_widget_show_all(bt_list_);
+      return;
+    }
+
+    for (std::size_t i = 0; i < bt_entries_.size(); ++i) {
+      const auto& e = bt_entries_[i];
+      auto* row_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+      gtk_container_set_border_width(GTK_CONTAINER(row_box), 4);
+      const std::string shown_name = e.name.empty() ? "(Unnamed device)" : midnight::sanitize_display_text(e.name);
+      auto* name_lbl = gtk_label_new(shown_name.c_str());
+      gtk_label_set_xalign(GTK_LABEL(name_lbl), 0);
+      auto* meta_lbl = gtk_label_new((e.bd_addr + "  ·  " + tag).c_str());
+      gtk_box_pack_start(GTK_BOX(row_box), name_lbl, TRUE, TRUE, 0);
+      gtk_box_pack_start(GTK_BOX(row_box), meta_lbl, FALSE, FALSE, 0);
+      auto* row = gtk_list_box_row_new();
+      gtk_container_add(GTK_CONTAINER(row), row_box);
+      g_object_set_data(G_OBJECT(row), "bt-index", GINT_TO_POINTER(static_cast<int>(i)));
+      gtk_list_box_insert(GTK_LIST_BOX(bt_list_), row, -1);
+    }
+    gtk_widget_show_all(bt_list_);
+  }
+
+  void bluetooth_page(GtkWidget* grid, const std::vector<std::string>& adapters) {
+    auto* top_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    auto* help = gtk_label_new("Scan, pair, and connect Bluetooth devices through hccontrol and hcsecd.");
+    gtk_label_set_line_wrap(GTK_LABEL(help), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(help), 0);
+    bt_spinner_ = gtk_spinner_new();
+    gtk_box_pack_start(GTK_BOX(top_bar), help, TRUE, TRUE, 0);
+    gtk_box_pack_end(GTK_BOX(top_bar), bt_spinner_, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), top_bar, 0, row_++, 2, 1);
+
+    bt_adapter_combo_ = gtk_combo_box_text_new();
+    for (const auto& a : adapters) gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(bt_adapter_combo_), a.c_str(), a.c_str());
+    gtk_combo_box_set_active(GTK_COMBO_BOX(bt_adapter_combo_), 0);
+    add(grid, "Bluetooth adapter", bt_adapter_combo_);
+
+    auto* btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    bt_scan_btn_ = gtk_button_new_with_label("Scan");
+    bt_paired_btn_ = gtk_button_new_with_label("Load Paired");
+    bt_pair_btn_ = gtk_button_new_with_label("Pair…");
+    bt_connect_btn_ = gtk_button_new_with_label("Connect");
+    bt_disconnect_btn_ = gtk_button_new_with_label("Disconnect");
+    bt_forget_btn_ = gtk_button_new_with_label("Forget");
+    for (auto* b : {bt_scan_btn_, bt_paired_btn_, bt_pair_btn_, bt_connect_btn_, bt_disconnect_btn_, bt_forget_btn_}) {
+      gtk_box_pack_start(GTK_BOX(btns), b, FALSE, FALSE, 0);
+    }
+    gtk_grid_attach(GTK_GRID(grid), btns, 0, row_++, 2, 1);
+
+    auto* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_size_request(scroll, -1, 180);
+    bt_list_ = gtk_list_box_new();
+    gtk_list_box_set_selection_mode(GTK_LIST_BOX(bt_list_), GTK_SELECTION_SINGLE);
+    gtk_container_add(GTK_CONTAINER(scroll), bt_list_);
+    gtk_grid_attach(GTK_GRID(grid), scroll, 0, row_++, 2, 1);
+
+    auto selected_bt = [this]() -> const midnight::BluetoothScanEntry* {
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(bt_list_));
+      if (!row) return nullptr;
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "bt-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= bt_entries_.size()) return nullptr;
+      return &bt_entries_[static_cast<std::size_t>(idx)];
+    };
+
+    g_signal_connect(bt_scan_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const char* node = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->bt_adapter_combo_));
+      if (!node || !*node) return;
+      gtk_label_set_text(GTK_LABEL(self->status_), "Scanning for Bluetooth devices...");
+      self->run_device_helper("action=bt-scan\nnode=" + std::string(node) + "\n",
+          [self](bool ok, const std::string& out, const std::string& err) {
+            if (!ok) { self->fail("Bluetooth scan failed:\n" + err); return; }
+            self->populate_bt_list(out, "Discovered");
+            gtk_label_set_text(GTK_LABEL(self->status_), "Bluetooth scan complete.");
+          });
+    }), this);
+
+    g_signal_connect(bt_paired_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      self->run_device_helper("action=bt-list-paired\n",
+          [self](bool ok, const std::string& out, const std::string& err) {
+            if (!ok) { self->fail("Could not load paired devices:\n" + err); return; }
+            self->populate_bt_list(out, "Paired");
+            gtk_label_set_text(GTK_LABEL(self->status_), "Loaded paired Bluetooth devices.");
+          });
+    }), this);
+
+    g_signal_connect(bt_pair_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(self->bt_list_));
+      if (!row) { self->fail("Select a Bluetooth device to pair."); return; }
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "bt-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= self->bt_entries_.size()) return;
+      const auto entry = self->bt_entries_[static_cast<std::size_t>(idx)];
+      const char* node = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->bt_adapter_combo_));
+      if (!node || !*node) return;
+
+      auto* dialog = gtk_dialog_new_with_buttons("Pair Bluetooth Device", GTK_WINDOW(self->window_),
+          GTK_DIALOG_MODAL, "_Cancel", GTK_RESPONSE_CANCEL, "_Pair & Connect", GTK_RESPONSE_ACCEPT, nullptr);
+      auto* area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+      auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+      gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+      gtk_container_add(GTK_CONTAINER(area), box);
+      auto* lbl = gtk_label_new(("PIN code for " + entry.bd_addr + " (leave empty for no PIN):").c_str());
+      auto* pin_entry = gtk_entry_new();
+      gtk_entry_set_text(GTK_ENTRY(pin_entry), "0000");
+      gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(box), pin_entry, FALSE, FALSE, 0);
+      gtk_widget_show_all(dialog);
+      const int resp = gtk_dialog_run(GTK_DIALOG(dialog));
+      const std::string pin = gtk_entry_get_text(GTK_ENTRY(pin_entry));
+      gtk_widget_destroy(dialog);
+      if (resp != GTK_RESPONSE_ACCEPT) return;
+      if (!midnight::is_valid_bt_pin(pin)) { self->fail("Invalid PIN (max 16 printable ASCII chars)."); return; }
+
+      std::string req = "action=bt-pair\nnode=" + std::string(node) +
+          "\naddr=" + entry.bd_addr +
+          "\nname_hex=" + midnight::hex_encode(entry.name) +
+          "\npin_hex=" + midnight::hex_encode(pin) + "\n";
+      self->run_device_helper(req, [self, entry](bool ok, const std::string&, const std::string& err) {
+        if (!ok) { self->fail("Bluetooth pairing failed:\n" + err); return; }
+        gtk_label_set_text(GTK_LABEL(self->status_), ("Paired and connected to " + entry.bd_addr + ".").c_str());
+      });
+    }), this);
+
+    g_signal_connect(bt_connect_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(self->bt_list_));
+      if (!row) { self->fail("Select a Bluetooth device."); return; }
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "bt-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= self->bt_entries_.size()) return;
+      const auto entry = self->bt_entries_[static_cast<std::size_t>(idx)];
+      const char* node = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->bt_adapter_combo_));
+      if (!node || !*node) return;
+      self->run_device_helper("action=bt-connect\nnode=" + std::string(node) + "\naddr=" + entry.bd_addr + "\n",
+          [self, entry](bool ok, const std::string&, const std::string& err) {
+            if (!ok) { self->fail("Bluetooth connect failed:\n" + err); return; }
+            gtk_label_set_text(GTK_LABEL(self->status_), ("Connected to " + entry.bd_addr + ".").c_str());
+          });
+    }), this);
+
+    g_signal_connect(bt_disconnect_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(self->bt_list_));
+      if (!row) { self->fail("Select a Bluetooth device."); return; }
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "bt-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= self->bt_entries_.size()) return;
+      const auto entry = self->bt_entries_[static_cast<std::size_t>(idx)];
+      const char* node = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->bt_adapter_combo_));
+      if (!node || !*node) return;
+      self->run_device_helper("action=bt-disconnect\nnode=" + std::string(node) + "\naddr=" + entry.bd_addr + "\n",
+          [self, entry](bool ok, const std::string&, const std::string& err) {
+            if (!ok) { self->fail("Bluetooth disconnect failed:\n" + err); return; }
+            gtk_label_set_text(GTK_LABEL(self->status_), ("Disconnected " + entry.bd_addr + ".").c_str());
+          });
+    }), this);
+
+    g_signal_connect(bt_forget_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      auto* row = gtk_list_box_get_selected_row(GTK_LIST_BOX(self->bt_list_));
+      if (!row) { self->fail("Select a Bluetooth device."); return; }
+      const int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row), "bt-index"));
+      if (idx < 0 || static_cast<std::size_t>(idx) >= self->bt_entries_.size()) return;
+      const auto entry = self->bt_entries_[static_cast<std::size_t>(idx)];
+      self->run_device_helper("action=bt-unpair\naddr=" + entry.bd_addr + "\n",
+          [self, entry](bool ok, const std::string&, const std::string& err) {
+            if (!ok) { self->fail("Could not forget Bluetooth device:\n" + err); return; }
+            gtk_label_set_text(GTK_LABEL(self->status_), ("Removed " + entry.bd_addr + " from hcsecd.conf.").c_str());
+          });
+    }), this);
+
+    (void)selected_bt;
+    populate_bt_list("", "");
   }
 
   void shortcut_page(GtkWidget* grid) {
