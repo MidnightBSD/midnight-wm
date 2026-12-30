@@ -1,0 +1,38 @@
+.\" Copyright (c) 2026 Lucas Holt
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 30, 2026
+.Dt MIDNIGHTBSD-PLAYER 1
+.Os
+.Sh NAME
+.Nm midnightbsd-player
+.Nd Midnight Workspace audio and video player
+.Sh SYNOPSIS
+.Nm
+.Op Ar file-or-directory ...
+.Sh DESCRIPTION
+.Nm
+is a GTK 3 and GStreamer media player for Midnight Workspace.
+It plays local video and audio files (including MP3, FLAC, OGG, Opus, WAV,
+M4A, MP4, MKV, WebM, AVI, and MOV) using GStreamer
+.Ql playbin .
+.Pp
+Files and directories passed on the command line, opened from the file manager,
+or dropped onto the window are added to the playlist.
+.Sh KEYBOARD SHORTCUTS
+.Bl -tag -width Ds
+.It Space
+Toggle play and pause.
+.It Left / Right
+Seek backward or forward by 10 seconds.
+.It Up / Down
+Adjust volume by 5%.
+.It M
+Toggle mute.
+.It F , F11
+Toggle fullscreen; Escape exits fullscreen.
+.It Ctrl+O
+Open media files.
+.El
+.Sh SEE ALSO
+.Xr midnight-wm 1 ,
+.Xr midnightbsd-preview 1

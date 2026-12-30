@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MidnightBSD Media Player
+GenericName=Media Player
+Comment=Play audio and video files with GStreamer
+Exec=midnightbsd-player %F
+Icon=multimedia-player
+Terminal=false
+Categories=AudioVideo;Audio;Video;Player;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/wav;audio/mp4;audio/aac;video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/ogg;
+StartupNotify=true
