@@ -18,7 +18,8 @@ LIB_DEPENDS=	libsoup-3.0.so:devel/libsoup3 \
 		libsqlite3.so:databases/sqlite3 \
 		libpoppler-glib.so:graphics/poppler-glib \
 		libgstreamer-1.0.so:multimedia/gstreamer1 \
-		libgstvideo-1.0.so:multimedia/gstreamer1-plugins
+		libgstvideo-1.0.so:multimedia/gstreamer1-plugins \
+		libpipewire-0.3.so:multimedia/pipewire
 BUILD_RUN_DEPENDS=	dbus-run-session:devel/dbus
 TEST_DEPENDS=	Xvfb:x11-servers/xorg-server@xvfb \
 		Xorg:x11-servers/xorg-server@xorg \
