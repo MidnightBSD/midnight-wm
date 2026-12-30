@@ -531,6 +531,26 @@ struct PortalMediaBackend::Impl {
           registry->allows_remote_input(*it->second->registry_id)) {
         if (const auto xbtn = map_evdev_button(button)) xtest_pointer_button(xcb, xbtn, state != 0);
       }
+    } else if (method == "NotifyPointerAxis") {
+      double dx = 0, dy = 0;
+      GVariant* opts = nullptr;
+      g_variant_get(params, "(&o@a{sv}dd)", &sess_h, &opts, &dx, &dy);
+      if (opts) g_variant_unref(opts);
+      auto it = sessions.find(sess_h);
+      if (it != sessions.end() && it->second->registry_id &&
+          registry->allows_remote_input(*it->second->registry_id)) {
+        const auto emit_axis = [&](double delta, std::uint8_t neg_btn, std::uint8_t pos_btn) {
+          if (delta == 0.0) return;
+          const std::uint8_t btn = delta < 0.0 ? neg_btn : pos_btn;
+          const int steps = std::clamp(static_cast<int>(std::lround(std::abs(delta) / 10.0)), 1, 16);
+          for (int i = 0; i < steps; ++i) {
+            xtest_pointer_button(xcb, btn, true);
+            xtest_pointer_button(xcb, btn, false);
+          }
+        };
+        emit_axis(dy, 4, 5);
+        emit_axis(dx, 6, 7);
+      }
     } else if (method == "NotifyPointerAxisDiscrete") {
       std::uint32_t axis = 0;
       std::int32_t steps = 0;
