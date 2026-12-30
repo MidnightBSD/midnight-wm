@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MidnightBSD Preview
+GenericName=Document and Image Viewer
+Comment=View images, PDF documents, and text files
+Exec=midnightbsd-preview %F
+Icon=image-x-generic
+Terminal=false
+Categories=Graphics;Viewer;Office;
+MimeType=application/pdf;image/png;image/jpeg;image/gif;image/svg+xml;image/webp;image/bmp;image/tiff;text/plain;
+StartupNotify=true

@@ -7,6 +7,7 @@ bin/midnight-wm
 bin/midnightbsd-calculator
 bin/midnightbsd-calendar
 bin/midnightbsd-open-folder
+bin/midnightbsd-preview
 bin/midnightbsd-search
 bin/midnightbsd-session
 bin/midnightbsd-settings
@@ -15,6 +16,7 @@ libexec/midnightbsd-device-helper
 libexec/midnightbsd-net-helper
 share/applications/midnightbsd-calculator.desktop
 share/applications/midnightbsd-calendar.desktop
+share/applications/midnightbsd-preview.desktop
 share/applications/midnightbsd-settings.desktop
 share/applications/midnightbsd-system-monitor.desktop
 share/applications/org.midnightbsd.Workspace.Files.desktop
@@ -22,6 +24,7 @@ share/man/man1/midnight-wm.1.gz
 share/man/man1/midnightbsd-calculator.1.gz
 share/man/man1/midnightbsd-calendar.1.gz
 share/man/man1/midnightbsd-open-folder.1.gz
+share/man/man1/midnightbsd-preview.1.gz
 share/man/man1/midnightbsd-search.1.gz
 share/man/man1/midnightbsd-settings.1.gz
 share/man/man1/midnightbsd-system-monitor.1.gz
