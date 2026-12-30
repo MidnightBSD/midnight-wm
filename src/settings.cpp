@@ -946,7 +946,7 @@ class Settings {
     std::string active_rec_id;
     for (const auto& ch : *channels) {
       if (ch.is_rec_source) {
-        const std::string id = std::to_string(ch.id);
+        const std::string id = std::to_string(ch.id) + ":" + ch.name;
         gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(snd_rec_combo_), id.c_str(),
             (ch.label + " (" + ch.name + ")").c_str());
         if (ch.is_active_rec && active_rec_id.empty()) active_rec_id = id;
@@ -964,13 +964,17 @@ class Settings {
       gtk_widget_set_hexpand(scale, TRUE);
 
       g_object_set_data(G_OBJECT(scale), "mixer-channel", GINT_TO_POINTER(ch.id));
+      g_object_set_data_full(G_OBJECT(scale), "mixer-channel-name", g_strdup(ch.name.c_str()), g_free);
       g_signal_connect(scale, "value-changed", G_CALLBACK(+[](GtkRange* range, gpointer data) {
         auto* self = static_cast<Settings*>(data);
         if (self->snd_reloading_) return;
         const int ch_id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(range), "mixer-channel"));
+        const char* ch_name = static_cast<const char*>(g_object_get_data(G_OBJECT(range), "mixer-channel-name"));
         const int val = static_cast<int>(std::lround(gtk_range_get_value(range)));
         if (auto r = midnight::set_mixer_channel_level(ch_id, val, val, self->snd_current_unit_); !r) {
           gtk_label_set_text(GTK_LABEL(self->status_), r.error().c_str());
+        } else if (ch_name) {
+          (void)midnight::save_sound_channel_pref(self->snd_current_unit_, ch_name, val);
         }
       }), this);
 
@@ -1064,10 +1068,15 @@ class Settings {
       if (self->snd_reloading_) return;
       const char* id = gtk_combo_box_get_active_id(combo);
       if (!id || !*id) return;
-      if (auto r = midnight::set_mixer_recording_source(std::atoi(id), self->snd_current_unit_); !r) {
+      const std::string spec = id;
+      const auto colon = spec.find(':');
+      const int ch_id = std::atoi(spec.c_str());
+      const std::string ch_name = colon != std::string::npos ? spec.substr(colon + 1) : "";
+      if (auto r = midnight::set_mixer_recording_source(ch_id, self->snd_current_unit_); !r) {
         self->fail("Could not switch recording source: " + r.error());
       } else {
-        gtk_label_set_text(GTK_LABEL(self->status_), "Recording input source updated.");
+        if (!ch_name.empty()) (void)midnight::save_sound_rec_source_pref(self->snd_current_unit_, ch_name);
+        gtk_label_set_text(GTK_LABEL(self->status_), "Recording input source updated and saved.");
       }
     }), this);
 
@@ -1159,7 +1168,19 @@ class Settings {
 
     bt_adapter_combo_ = gtk_combo_box_text_new();
     for (const auto& a : adapters) gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(bt_adapter_combo_), a.c_str(), a.c_str());
-    gtk_combo_box_set_active(GTK_COMBO_BOX(bt_adapter_combo_), 0);
+    if (auto prefs = midnight::load_bluetooth_prefs(); prefs && !prefs->preferred_adapter.empty()) {
+      gtk_combo_box_set_active_id(GTK_COMBO_BOX(bt_adapter_combo_), prefs->preferred_adapter.c_str());
+    }
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(bt_adapter_combo_)) < 0) {
+      gtk_combo_box_set_active(GTK_COMBO_BOX(bt_adapter_combo_), 0);
+    }
+    g_signal_connect(bt_adapter_combo_, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer) {
+      const char* id = gtk_combo_box_get_active_id(combo);
+      if (!id || !*id) return;
+      auto prefs = midnight::load_bluetooth_prefs().value_or(midnight::BluetoothPrefs{});
+      prefs.preferred_adapter = id;
+      (void)midnight::save_bluetooth_prefs(prefs);
+    }), nullptr);
     add(grid, "Bluetooth adapter", bt_adapter_combo_);
 
     auto* btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -1593,9 +1614,13 @@ class Settings {
         self->refresh_displays();
         gtk_label_set_text(GTK_LABEL(self->status_), "Display settings reverted.");
       } else {
+        if (auto saved = midnight::save_display_setting(next); !saved) {
+          self->fail("Applied display settings, but could not save displays.ini:\n" + saved.error());
+        } else {
+          gtk_label_set_text(GTK_LABEL(self->status_),
+              ("Display settings applied and saved for " + cur->name + ".").c_str());
+        }
         self->refresh_displays();
-        gtk_label_set_text(GTK_LABEL(self->status_),
-            ("Display settings applied to " + cur->name + ".").c_str());
       }
     }), this);
 

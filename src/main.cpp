@@ -1,8 +1,10 @@
 #include "autostart.hpp"
 #include "application_restore.hpp"
+#include "audio_mixer.hpp"
 #include "clipboard.hpp"
 #include "compositor.hpp"
 #include "config.hpp"
+#include "display_config.hpp"
 #include "dnd.hpp"
 #include "file_manager1.hpp"
 #include "keyring_session.hpp"
@@ -155,6 +157,8 @@ int main(int argc, char** argv) {
 
   midnight::KeyringSession keyring;
   keyring.initialize();
+  midnight::apply_saved_displays();
+  midnight::apply_saved_sound();
 
   int result = 0;
   {

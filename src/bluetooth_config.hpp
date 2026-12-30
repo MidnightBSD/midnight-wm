@@ -3,6 +3,7 @@
 #pragma once
 
 #include <expected>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,5 +49,18 @@ bool is_valid_bt_pin(std::string_view pin);
 std::vector<BluetoothScanEntry> parse_hccontrol_inquiry(std::string_view output);
 std::string parse_hccontrol_remote_name(std::string_view output);
 std::optional<int> parse_hccontrol_handle(std::string_view connection_list, std::string_view bd_addr);
+
+struct BluetoothPrefs {
+  std::string preferred_adapter;
+  std::vector<std::string> auto_connect_addrs;
+  bool operator==(const BluetoothPrefs&) const = default;
+};
+
+std::filesystem::path default_bluetooth_config_path();
+std::expected<BluetoothPrefs, std::string> load_bluetooth_prefs(
+    const std::filesystem::path& path = default_bluetooth_config_path());
+std::expected<void, std::string> save_bluetooth_prefs(
+    const BluetoothPrefs& prefs,
+    const std::filesystem::path& path = default_bluetooth_config_path());
 
 }  // namespace midnight

@@ -3,6 +3,7 @@
 #include "audio_mixer.hpp"
 #include "bluetooth_config.hpp"
 
+#include <filesystem>
 #include <iostream>
 
 using namespace midnight;
@@ -77,5 +78,25 @@ int main() {
              reparsed->remove_device("00:11:22:33:44:55") &&
              reparsed->devices().empty(), "roundtrip & remove hcsecd")) return 1;
 
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "midnight_sound_bt_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  const auto snd_ini = tmp_dir / "sound.ini";
+  if (!check(save_sound_channel_pref(0, "vol", 75, snd_ini).has_value() &&
+             save_sound_rec_source_pref(0, "mic", snd_ini).has_value(), "save sound.ini")) return 1;
+  auto snd_loaded = load_sound_prefs(snd_ini);
+  if (!check(snd_loaded && snd_loaded->size() == 1 && (*snd_loaded)[0].unit == 0 &&
+             (*snd_loaded)[0].rec_source == "mic" && (*snd_loaded)[0].levels.at("vol") == 75,
+             "load sound.ini")) return 1;
+
+  const auto bt_ini = tmp_dir / "bluetooth.ini";
+  BluetoothPrefs bt_prefs{"ubt0hci", {"00:11:22:33:44:55"}};
+  if (!check(save_bluetooth_prefs(bt_prefs, bt_ini).has_value(), "save bluetooth.ini")) return 1;
+  auto bt_loaded = load_bluetooth_prefs(bt_ini);
+  if (!check(bt_loaded && *bt_loaded == bt_prefs, "load bluetooth.ini")) return 1;
+
+  std::filesystem::remove_all(tmp_dir, ec);
   return 0;
 }

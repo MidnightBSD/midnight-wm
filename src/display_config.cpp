@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "display_config.hpp"
 
+#include <gio/gio.h>
+#include <glib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <memory>
 #include <sstream>
 
 namespace midnight {
@@ -161,6 +165,133 @@ std::expected<std::vector<std::string>, std::string> build_xrandr_args(const Dis
     args.push_back(std::to_string(req.x) + "x" + std::to_string(req.y));
   }
   return args;
+}
+
+std::filesystem::path default_displays_config_path() {
+  return std::filesystem::path(g_get_user_config_dir()) / "midnight-wm" / "displays.ini";
+}
+
+std::expected<std::vector<DisplayApplyRequest>, std::string> load_saved_displays(
+    const std::filesystem::path& path) {
+  std::unique_ptr<GKeyFile, decltype(&g_key_file_free)> kf(g_key_file_new(), g_key_file_free);
+  GError* err = nullptr;
+  if (!g_key_file_load_from_file(kf.get(), path.c_str(), G_KEY_FILE_NONE, &err)) {
+    if (g_error_matches(err, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+      g_error_free(err);
+      return {};
+    }
+    std::string msg = err ? err->message : "Cannot read displays.ini";
+    g_clear_error(&err);
+    return std::unexpected(msg);
+  }
+
+  gsize n_groups = 0;
+  gchar** groups = g_key_file_get_groups(kf.get(), &n_groups);
+  std::vector<DisplayApplyRequest> result;
+  for (gsize i = 0; i < n_groups; ++i) {
+    const std::string output = groups[i];
+    if (!is_valid_output_name(output)) continue;
+    DisplayApplyRequest req;
+    req.output = output;
+    if (g_key_file_has_key(kf.get(), groups[i], "enabled", nullptr))
+      req.enabled = g_key_file_get_boolean(kf.get(), groups[i], "enabled", nullptr);
+    if (g_key_file_has_key(kf.get(), groups[i], "primary", nullptr))
+      req.primary = g_key_file_get_boolean(kf.get(), groups[i], "primary", nullptr);
+    if (gchar* m = g_key_file_get_string(kf.get(), groups[i], "mode", nullptr)) {
+      req.mode = m;
+      g_free(m);
+    }
+    if (gchar* r = g_key_file_get_string(kf.get(), groups[i], "rate", nullptr)) {
+      req.rate = r;
+      g_free(r);
+    }
+    if (gchar* rot = g_key_file_get_string(kf.get(), groups[i], "rotation", nullptr)) {
+      if (is_valid_rotation(rot)) req.rotation = rot;
+      g_free(rot);
+    }
+    if (g_key_file_has_key(kf.get(), groups[i], "x", nullptr) &&
+        g_key_file_has_key(kf.get(), groups[i], "y", nullptr)) {
+      req.x = g_key_file_get_integer(kf.get(), groups[i], "x", nullptr);
+      req.y = g_key_file_get_integer(kf.get(), groups[i], "y", nullptr);
+      req.set_position = true;
+    }
+    result.push_back(std::move(req));
+  }
+  g_strfreev(groups);
+  return result;
+}
+
+std::expected<void, std::string> save_display_setting(
+    const DisplayApplyRequest& req, const std::filesystem::path& path) {
+  if (!is_valid_output_name(req.output)) return std::unexpected("Invalid display output name");
+  std::unique_ptr<GKeyFile, decltype(&g_key_file_free)> kf(g_key_file_new(), g_key_file_free);
+  (void)g_key_file_load_from_file(kf.get(), path.c_str(), G_KEY_FILE_KEEP_COMMENTS, nullptr);
+
+  const char* grp = req.output.c_str();
+  g_key_file_set_boolean(kf.get(), grp, "enabled", req.enabled);
+  g_key_file_set_boolean(kf.get(), grp, "primary", req.primary);
+  if (!req.mode.empty()) g_key_file_set_string(kf.get(), grp, "mode", req.mode.c_str());
+  if (!req.rate.empty()) g_key_file_set_string(kf.get(), grp, "rate", req.rate.c_str());
+  g_key_file_set_string(kf.get(), grp, "rotation", req.rotation.c_str());
+  if (req.set_position) {
+    g_key_file_set_integer(kf.get(), grp, "x", req.x);
+    g_key_file_set_integer(kf.get(), grp, "y", req.y);
+  }
+
+  if (g_mkdir_with_parents(path.parent_path().c_str(), 0700) != 0)
+    return std::unexpected("Cannot create config directory");
+  gsize len = 0;
+  gchar* data = g_key_file_to_data(kf.get(), &len, nullptr);
+  GError* err = nullptr;
+  const gboolean ok = g_file_set_contents_full(path.c_str(), data, static_cast<gssize>(len),
+      static_cast<GFileSetContentsFlags>(G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE),
+      0600, &err);
+  g_free(data);
+  if (!ok) {
+    std::string msg = err ? err->message : "Cannot save displays.ini";
+    g_clear_error(&err);
+    return std::unexpected(msg);
+  }
+  return {};
+}
+
+void apply_saved_displays(const std::filesystem::path& path) {
+  auto saved = load_saved_displays(path);
+  if (!saved || saved->empty()) return;
+
+  gchar* xrandr_bin = g_find_program_in_path("xrandr");
+  if (!xrandr_bin) return;
+
+  gchar* query_out = nullptr;
+  const gchar* q_argv[] = {xrandr_bin, "--query", nullptr};
+  gint exit_status = 0;
+  if (!g_spawn_sync(nullptr, const_cast<gchar**>(q_argv), nullptr,
+          static_cast<GSpawnFlags>(G_SPAWN_STDERR_TO_DEV_NULL), nullptr, nullptr,
+          &query_out, nullptr, &exit_status, nullptr) || exit_status != 0 || !query_out) {
+    g_free(query_out);
+    g_free(xrandr_bin);
+    return;
+  }
+  const auto connected_outputs = parse_xrandr_query(query_out);
+  g_free(query_out);
+
+  for (const auto& req : *saved) {
+    const bool is_connected = std::ranges::any_of(connected_outputs, [&](const DisplayOutput& o) {
+      return o.connected && o.name == req.output;
+    });
+    if (!is_connected) continue;
+    auto args = build_xrandr_args(req);
+    if (!args) continue;
+    std::vector<gchar*> argv;
+    argv.reserve(args->size() + 2);
+    argv.push_back(xrandr_bin);
+    for (const auto& a : *args) argv.push_back(const_cast<gchar*>(a.c_str()));
+    argv.push_back(nullptr);
+    (void)g_spawn_sync(nullptr, argv.data(), nullptr,
+        static_cast<GSpawnFlags>(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  }
+  g_free(xrandr_bin);
 }
 
 }  // namespace midnight
