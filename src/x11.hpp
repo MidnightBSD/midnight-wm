@@ -6,6 +6,7 @@
 #include "desktop_layout.hpp"
 #include "task_icon.hpp"
 #include "session_windows.hpp"
+#include "screen_share.hpp"
 #include "shortcuts.hpp"
 
 #include <cstdint>
@@ -44,6 +45,9 @@ public:
   void update_screen_size(std::uint16_t width, std::uint16_t height);
   void refresh_theme();
   void set_startup_notification(StartupNotification* startup) { startup_ = startup; }
+  void set_screen_share(ScreenShareRegistry* share) { screen_share_ = share; }
+  [[nodiscard]] std::vector<ShareMonitorSource> share_monitors() const;
+  [[nodiscard]] std::vector<ShareWindowSource> share_windows() const;
 
 private:
   enum class WindowRole { normal, dialog, utility, splash };
@@ -183,6 +187,7 @@ private:
   Shortcuts shortcuts_{};
   bool media_keys_{true};
   StartupNotification* startup_{};
+  ScreenShareRegistry* screen_share_{};
   std::map<xcb_window_t, Frame> frames_;
   std::vector<xcb_window_t> client_order_;
   std::vector<xcb_window_t> last_root_order_;

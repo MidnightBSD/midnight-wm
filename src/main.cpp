@@ -9,6 +9,7 @@
 #include "file_manager1.hpp"
 #include "keyring_session.hpp"
 #include "desktop_services.hpp"
+#include "screen_share.hpp"
 #include "dbus_menu.hpp"
 #include "dbus_menu_popup.hpp"
 #include "notifications.hpp"
@@ -199,6 +200,8 @@ int main(int argc, char** argv) {
           }, midnight::workspace_file_manager_name, midnight::workspace_file_manager_path);
       midnight::XSettings xsettings(connection, screen, screen_number);
       midnight::DesktopServices desktop_services(connection, shell.theme());
+      midnight::ScreenShareRegistry screen_share;
+      wm.set_screen_share(&screen_share);
       shell.set_exit_handler([&] {
         if (!window_reporter.request_logout()) running = false;
         else shell.show_session_notice("Waiting for applications to save before logout.");
@@ -312,6 +315,11 @@ int main(int argc, char** argv) {
             else shell.show_session_notice("Logout cancelled: an application cancelled, failed, or did not respond.");
           }
           desktop_services.tick();
+          screen_share.set_locked(desktop_services.screen_locked());
+          shell.set_screen_share_status(
+              screen_share.active_count(),
+              screen_share.has_remote_input(),
+              [&screen_share] { screen_share.stop_all(); });
           shell.tick();
           tray.tick();
           status_panel.tick();

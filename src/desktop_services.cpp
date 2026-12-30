@@ -201,12 +201,8 @@ struct DesktopServices::Impl {
         g_variant_new("(a{ss})", &environment), nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr, nullptr);
     return settings_object && idle_object && idle_alias;
   }
-  void tick() {
-    if (!owns_idle || inhibitors.empty() || !xcb) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (now - pulse_time < std::chrono::seconds(15) || (pulse && !pulse->done)) return;
-    pulse_time = now;
-    // Do not repeatedly raise the password dialog after an explicit lock.
+  bool is_screen_locked() const {
+    if (!xcb || !saver_status) return false;
     const auto* screen = xcb_setup_roots_iterator(xcb_get_setup(xcb)).data;
     auto* status = xcb_get_property_reply(xcb, xcb_get_property(xcb, false, screen->root,
         saver_status, XCB_ATOM_INTEGER, 0, 1), nullptr);
@@ -216,7 +212,15 @@ struct DesktopServices::Impl {
       locked = state == saver_lock || state == saver_auth;
     }
     std::free(status);
-    if (locked) return;
+    return locked;
+  }
+  void tick() {
+    if (!owns_idle || inhibitors.empty() || !xcb) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - pulse_time < std::chrono::seconds(15) || (pulse && !pulse->done)) return;
+    pulse_time = now;
+    // Do not repeatedly raise the password dialog after an explicit lock.
+    if (is_screen_locked()) return;
     // XScreenSaverSuspend covers the server's blanking/DPMS. nightsaver and
     // XScreenSaver daemons have their own idle timers. Their deactivate
     // command cannot unlock a locked session; explicit locking is never inhibited.
@@ -239,6 +243,7 @@ DesktopServices::~DesktopServices() = default;
 bool DesktopServices::initialize() { return impl_->initialize(); }
 void DesktopServices::tick() { impl_->tick(); }
 std::size_t DesktopServices::inhibitor_count() const { return impl_->inhibitors.size(); }
+bool DesktopServices::screen_locked() const { return impl_->is_screen_locked(); }
 void DesktopServices::refresh(const ThemeConfig& theme) {
   const bool color_changed = impl_->theme.dark_mode != theme.dark_mode;
   const bool accent_changed = impl_->theme.accent_color != theme.accent_color;

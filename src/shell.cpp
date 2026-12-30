@@ -82,6 +82,8 @@ constexpr int network_group_width = 24;
 constexpr int network_gap = 4;
 constexpr int network_popup_width = 420;
 constexpr int battery_gap = 4;
+constexpr int share_group_width = 72;
+constexpr int share_gap = 4;
 // Icon cache limits; see Shell::Impl::trim_icon_caches().
 constexpr std::size_t max_icon_surfaces = 512;
 constexpr std::size_t max_icon_files = 2048;
@@ -699,6 +701,9 @@ struct Shell::Impl {
   BatteryMonitor battery;
   std::optional<BatteryState> battery_state;
   std::chrono::steady_clock::time_point last_battery_poll{};
+  std::size_t share_sessions{};
+  bool share_remote_input{};
+  std::function<void()> share_stop_handler;
   std::chrono::steady_clock::time_point last_volume_poll{};
   std::shared_ptr<bool> alive{std::make_shared<bool>(true)};
   int transfers_in_progress{};
@@ -1911,6 +1916,16 @@ struct Shell::Impl {
         const auto label = battery_state->percent ? std::to_string(*battery_state->percent) + "%" : "?";
         text(cr, label, x + 27, 8, battery_group_width - 31, 11, false, true);
       }
+      if (show_share()) {
+        const int x = share_x();
+        bevel(cr, x, 4, share_group_width, 24);
+        cairo_save(cr);
+        cairo_set_source_rgb(cr, 0.85, 0.22, 0.20);
+        cairo_arc(cr, x + 10, 16, 4.0, 0, 2 * std::numbers::pi);
+        cairo_fill(cr);
+        cairo_restore(cr);
+        text(cr, share_remote_input ? "Remote" : "Sharing", x + 18, 8, share_group_width - 22, 11, false, true);
+      }
       bevel(cr, search_x(), 4, 28, 24);
       cairo_save(cr);
       cairo_set_source_rgb(cr, config.text_color[0], config.text_color[1], config.text_color[2]);
@@ -1974,9 +1989,14 @@ struct Shell::Impl {
   bool show_network() const { return network_x() >= task_start_x; }
   int bluetooth_x() const { return (show_network() ? network_x() : tray_x()) - network_group_width - network_gap; }
   bool show_bluetooth() const { return bluetooth_x() >= task_start_x; }
-  int status_left() const {
+  int share_base_x() const {
     if (show_bluetooth()) return bluetooth_x();
     return show_network() ? network_x() : show_battery() ? battery_x() : show_volume() ? volume_x() : tray_x();
+  }
+  int share_x() const { return share_base_x() - share_group_width - share_gap; }
+  bool show_share() const { return share_sessions > 0 && share_x() >= task_start_x; }
+  int status_left() const {
+    return show_share() ? share_x() : share_base_x();
   }
 
   TaskLayout task_layout(std::size_t count) const {
@@ -3974,6 +3994,13 @@ struct Shell::Impl {
         }
         return;
       }
+      if (show_share() && event->event_x >= share_x() && event->event_x < share_x() + share_group_width) {
+        if (event->detail == 1 && share_stop_handler) {
+          share_stop_handler();
+          show_notice("Screen sharing stopped");
+        }
+        return;
+      }
       if (show_bluetooth() && event->event_x >= bluetooth_x() && event->event_x < bluetooth_x() + network_group_width) {
         if (event->detail == 1) toggle_bluetooth_popup();
         return;
@@ -4870,6 +4897,14 @@ const std::array<double, 3>& Shell::accent_color() const {
 }
 
 void Shell::show_session_notice(const std::string& message) { impl_->show_notice(message); }
+void Shell::set_screen_share_status(std::size_t active_sessions, bool remote_input, std::function<void()> on_stop) {
+  if (impl_->share_sessions == active_sessions && impl_->share_remote_input == remote_input && !on_stop == !impl_->share_stop_handler)
+    return;
+  impl_->share_sessions = active_sessions;
+  impl_->share_remote_input = remote_input;
+  impl_->share_stop_handler = std::move(on_stop);
+  impl_->draw_panel();
+}
 
 void Shell::set_exit_handler(std::function<void()> handler) {
   impl_->exit_handler = std::move(handler);

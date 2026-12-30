@@ -1,4 +1,5 @@
 #include "x11.hpp"
+#include "display_text.hpp"
 #include "x11_timestamp.hpp"
 #include "shell.hpp"
 #include "ui_theme.hpp"
@@ -1128,6 +1129,7 @@ void X11WindowManager::unmanage(xcb_window_t client, bool destroyed) {
   frames_.erase(it);
   release_user_time_window(frame.user_time_window);
   std::erase(client_order_, client);
+  if (screen_share_) screen_share_->on_window_closed(client);
   const bool was_active = active_ == client;
   if (was_active) {
     active_ = XCB_WINDOW_NONE;
@@ -1903,6 +1905,9 @@ void X11WindowManager::refresh_display_layout(std::uint16_t width, std::uint16_t
   }
   if (width == screen_width_ && height == screen_height_ && monitors == monitors_ &&
       fullscreen_monitors == fullscreen_layout_) return;
+  auto notify_monitors = [this]() {
+    if (screen_share_) screen_share_->on_monitors_changed(share_monitors());
+  };
   screen_width_ = width; screen_height_ = height;
   monitors_ = std::move(monitors);
   fullscreen_layout_ = std::move(fullscreen_monitors);
@@ -1938,6 +1943,7 @@ void X11WindowManager::refresh_display_layout(std::uint16_t width, std::uint16_t
       resize_frame(frame);
     }
   }
+  notify_monitors();
 }
 
 void X11WindowManager::handle(xcb_generic_event_t* event) {
@@ -2404,5 +2410,59 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
   }
   default: break;
   }
+}
+
+std::vector<ShareMonitorSource> X11WindowManager::share_monitors() const {
+  std::vector<ShareMonitorSource> result;
+  result.reserve(monitors_.size());
+  for (std::size_t i = 0; i < monitors_.size(); ++i) {
+    const auto& m = monitors_[i];
+    std::string label;
+    if (m.name != XCB_ATOM_NONE) {
+      Reply<xcb_get_atom_name_reply_t> reply(
+          xcb_get_atom_name_reply(connection_, xcb_get_atom_name(connection_, m.name), nullptr),
+          std::free);
+      if (reply) {
+        const int len = xcb_get_atom_name_name_length(reply.get());
+        if (len > 0)
+          label = sanitize_display_text(std::string_view(xcb_get_atom_name_name(reply.get()),
+              static_cast<std::size_t>(len)));
+      }
+    }
+    if (label.empty()) label = "Monitor " + std::to_string(i + 1);
+    result.push_back(ShareMonitorSource{
+        .index = static_cast<std::uint32_t>(i),
+        .name = std::move(label),
+        .x = m.x,
+        .y = m.y,
+        .width = m.width,
+        .height = m.height,
+        .primary = m.primary,
+    });
+  }
+  return result;
+}
+
+std::vector<ShareWindowSource> X11WindowManager::share_windows() const {
+  std::vector<ShareWindowSource> result;
+  result.reserve(client_order_.size());
+  for (const auto client : client_order_) {
+    const auto it = frames_.find(client);
+    if (it == frames_.end()) continue;
+    const auto& frame = it->second;
+    if (!frame.mapped || frame.role == WindowRole::splash) continue;
+    result.push_back(ShareWindowSource{
+        .id = client,
+        .title = sanitize_display_text(frame.title),
+        .app_id = sanitize_display_text(frame.icon.wm_class),
+        .x = frame.x,
+        .y = frame.y,
+        .width = frame.width,
+        .height = frame.height,
+        .desktop = frame.desktop,
+        .visible = frame.visible,
+    });
+  }
+  return result;
 }
 } // namespace midnight
