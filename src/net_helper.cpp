@@ -10,6 +10,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if (defined(__MidnightBSD__) || defined(__FreeBSD__)) && __has_include(<capsicum_helpers.h>)
+#include <capsicum_helpers.h>
+#define MIDNIGHT_HAVE_CAPSICUM 1
+#endif
+
 #include <array>
 #include <cerrno>
 #include <cstdlib>
@@ -89,6 +94,22 @@ std::expected<void, std::string> run_checked(const char* path, const std::vector
   return {};
 }
 
+std::expected<std::string, std::string> read_text_file_fd(int fd, const char* path) {
+  std::string out;
+  std::array<char, 4096> buf{};
+  ssize_t n = 0;
+  while ((n = read(fd, buf.data(), buf.size())) > 0) {
+    out.append(buf.data(), static_cast<std::size_t>(n));
+    if (out.size() > 512 * 1024) {
+      return std::unexpected(std::string(path) + " exceeds 512 KiB limit");
+    }
+  }
+  if (n < 0) {
+    return std::unexpected(std::string("Read failed for ") + path + ": " + std::strerror(errno));
+  }
+  return out;
+}
+
 std::expected<std::string, std::string> read_text_file(const char* path, bool& exists) {
   const int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) {
@@ -96,23 +117,22 @@ std::expected<std::string, std::string> read_text_file(const char* path, bool& e
     return std::unexpected(std::string("Cannot open ") + path + ": " + std::strerror(errno));
   }
   exists = true;
-  std::string out;
-  std::array<char, 4096> buf{};
-  ssize_t n = 0;
-  while ((n = read(fd, buf.data(), buf.size())) > 0) {
-    out.append(buf.data(), static_cast<std::size_t>(n));
-    if (out.size() > 512 * 1024) {
-      close(fd);
-      return std::unexpected(std::string(path) + " exceeds 512 KiB limit");
-    }
-  }
-  if (n < 0) {
-    const int err = errno;
-    close(fd);
-    return std::unexpected(std::string("Read failed for ") + path + ": " + std::strerror(err));
-  }
+  auto out = read_text_file_fd(fd, path);
   close(fd);
   return out;
+}
+
+std::expected<void, std::string> enter_capsicum_read(int fd) {
+#ifdef MIDNIGHT_HAVE_CAPSICUM
+  cap_rights_t rights;
+  cap_rights_init(&rights, CAP_READ, CAP_FSTAT);
+  if (caph_rights_limit(fd, &rights) < 0 || caph_limit_stdio() < 0 || caph_enter() < 0) {
+    return std::unexpected(std::string("Capsicum sandbox failed: ") + std::strerror(errno));
+  }
+#else
+  (void)fd;
+#endif
+  return {};
 }
 
 std::expected<void, std::string> write_atomic_file(const char* path, std::string_view content, mode_t mode) {
@@ -201,10 +221,18 @@ std::expected<void, std::string> handle_scan(const std::map<std::string, std::st
 }
 
 std::expected<void, std::string> handle_list_saved() {
-  bool exists = false;
-  auto content = read_text_file(kWpaSupplicantPath, exists);
+  const int fd = open(kWpaSupplicantPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ENOENT) return {};
+    return std::unexpected(std::string("Cannot open ") + kWpaSupplicantPath + ": " + std::strerror(errno));
+  }
+  if (auto cap = enter_capsicum_read(fd); !cap) {
+    close(fd);
+    return cap;
+  }
+  auto content = read_text_file_fd(fd, kWpaSupplicantPath);
+  close(fd);
   if (!content) return std::unexpected(content.error());
-  if (!exists) return {};
   auto cfg = midnight::WpaSupplicantConfig::parse(*content);
   if (!cfg) return std::unexpected(cfg.error());
   for (const auto& net : cfg->networks()) {
