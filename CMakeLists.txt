@@ -26,7 +26,7 @@ pkg_check_modules(DEPS REQUIRED IMPORTED_TARGET
   xcb xcb-icccm xcb-keysyms xcb-xfixes xcb-randr xcb-xinerama xcb-sync xcb-screensaver cairo-xcb pangocairo
   gio-2.0 gio-unix-2.0 gdk-pixbuf-2.0 garcon-1 sqlite3)
 
-add_library(midnight_core src/folder_view.cpp src/content_size.cpp src/store.cpp src/model.cpp src/config.cpp src/shortcuts.cpp src/session.cpp src/private_state.cpp src/session_bus.cpp src/application_session.cpp src/application_checkpoint.cpp src/session_windows.cpp src/application_restore.cpp src/audio.cpp src/audio_mixer.cpp src/backlight.cpp src/battery.cpp src/application_defaults.cpp src/startup_applications.cpp src/network.cpp src/network_config.cpp src/bluetooth.cpp src/bluetooth_config.cpp src/wallpaper.cpp
+add_library(midnight_core src/folder_view.cpp src/content_size.cpp src/store.cpp src/model.cpp src/config.cpp src/shortcuts.cpp src/session.cpp src/private_state.cpp src/session_bus.cpp src/application_session.cpp src/application_checkpoint.cpp src/session_windows.cpp src/application_restore.cpp src/audio.cpp src/audio_mixer.cpp src/backlight.cpp src/battery.cpp src/application_defaults.cpp src/startup_applications.cpp src/network.cpp src/network_config.cpp src/bluetooth.cpp src/bluetooth_config.cpp src/display_config.cpp src/wallpaper.cpp
   src/session_reaper.cpp
   src/desktop_launcher.cpp src/thumbnail.cpp src/recent_files.cpp
   src/startup_notification.cpp src/browser_launcher.cpp src/terminal_launcher.cpp src/task_icon.cpp)
@@ -218,6 +218,9 @@ add_test(NAME network_config_test COMMAND network_config_test)
 add_executable(sound_bluetooth_test tests/sound_bluetooth_test.cpp src/audio_mixer.cpp src/bluetooth_config.cpp)
 target_include_directories(sound_bluetooth_test PRIVATE src)
 add_test(NAME sound_bluetooth_test COMMAND sound_bluetooth_test)
+add_executable(display_config_test tests/display_config_test.cpp src/display_config.cpp)
+target_include_directories(display_config_test PRIVATE src)
+add_test(NAME display_config_test COMMAND display_config_test)
 add_executable(session_test tests/session_test.cpp)
 target_link_libraries(session_test PRIVATE midnight_core)
 add_test(NAME session_test COMMAND session_test)

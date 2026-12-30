@@ -5,6 +5,7 @@
 #include "bluetooth.hpp"
 #include "bluetooth_config.hpp"
 #include "config.hpp"
+#include "display_config.hpp"
 #include "display_text.hpp"
 #include "network.hpp"
 #include "network_config.hpp"
@@ -135,6 +136,9 @@ class Settings {
     auto* network = page(notebook, "Network");
     row_ = 0;
     network_page(network);
+    auto* display = page(notebook, "Display");
+    row_ = 0;
+    display_page(display);
     auto* sound = page(notebook, "Sound");
     row_ = 0;
     sound_page(sound);
@@ -270,6 +274,18 @@ class Settings {
   GtkWidget* bt_list_{};
   std::vector<midnight::BluetoothScanEntry> bt_entries_;
   bool bt_busy_{false};
+
+  GtkWidget* disp_output_combo_{};
+  GtkWidget* disp_enabled_check_{};
+  GtkWidget* disp_primary_check_{};
+  GtkWidget* disp_mode_combo_{};
+  GtkWidget* disp_rate_combo_{};
+  GtkWidget* disp_rotate_combo_{};
+  GtkWidget* disp_x_spin_{};
+  GtkWidget* disp_y_spin_{};
+  GtkWidget* disp_apply_btn_{};
+  std::vector<midnight::DisplayOutput> disp_outputs_;
+  bool disp_reloading_{false};
 
   static std::string run_unprivileged_sync(const char* const* argv) {
     GError* error = nullptr;
@@ -1283,6 +1299,307 @@ class Settings {
 
     (void)selected_bt;
     populate_bt_list("", "");
+  }
+
+  static bool run_xrandr(const std::vector<std::string>& args, std::string& out, std::string& err_msg) {
+    gchar* xrandr_bin = g_find_program_in_path("xrandr");
+    if (!xrandr_bin) {
+      err_msg = "xrandr was not found in PATH.";
+      return false;
+    }
+    std::vector<gchar*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(xrandr_bin);
+    for (const auto& a : args) argv.push_back(const_cast<gchar*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    GError* error = nullptr;
+    gchar* stdout_buf = nullptr;
+    gchar* stderr_buf = nullptr;
+    gint exit_status = 0;
+    const gboolean spawned = g_spawn_sync(nullptr, argv.data(), nullptr, G_SPAWN_DEFAULT,
+        nullptr, nullptr, &stdout_buf, &stderr_buf, &exit_status, &error);
+    g_free(xrandr_bin);
+    if (!spawned) {
+      err_msg = error ? error->message : "Failed to run xrandr.";
+      g_clear_error(&error);
+      return false;
+    }
+    out = stdout_buf ? stdout_buf : "";
+    err_msg = stderr_buf ? stderr_buf : "";
+    g_free(stdout_buf);
+    g_free(stderr_buf);
+    return exit_status == 0;
+  }
+
+  const midnight::DisplayOutput* selected_display_output() const {
+    const char* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(disp_output_combo_));
+    if (!id || !*id) return nullptr;
+    for (const auto& o : disp_outputs_) {
+      if (o.name == id) return &o;
+    }
+    return nullptr;
+  }
+
+  void populate_display_rates(const midnight::DisplayOutput& out, const std::string& res_id) {
+    disp_reloading_ = true;
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(disp_rate_combo_));
+    std::string active_rate;
+    std::string pref_rate;
+    for (const auto& m : out.modes) {
+      if (m.resolution() != res_id) continue;
+      for (const auto& r : m.rates) {
+        std::string label = r.text + " Hz";
+        if (r.preferred) label += " (preferred)";
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_rate_combo_), r.text.c_str(), label.c_str());
+        if (r.current && active_rate.empty()) active_rate = r.text;
+        if (r.preferred && pref_rate.empty()) pref_rate = r.text;
+      }
+      break;
+    }
+    if (!active_rate.empty()) gtk_combo_box_set_active_id(GTK_COMBO_BOX(disp_rate_combo_), active_rate.c_str());
+    else if (!pref_rate.empty()) gtk_combo_box_set_active_id(GTK_COMBO_BOX(disp_rate_combo_), pref_rate.c_str());
+    else gtk_combo_box_set_active(GTK_COMBO_BOX(disp_rate_combo_), 0);
+    disp_reloading_ = false;
+  }
+
+  void load_display_output_controls(const midnight::DisplayOutput& out) {
+    disp_reloading_ = true;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(disp_enabled_check_), out.active);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(disp_primary_check_), out.primary);
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(disp_rotate_combo_), out.rotation.c_str());
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(disp_x_spin_), out.x);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(disp_y_spin_), out.y);
+
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(disp_mode_combo_));
+    std::string cur_res;
+    for (const auto& m : out.modes) {
+      const std::string res = m.resolution();
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_mode_combo_), res.c_str(), res.c_str());
+      if (m.current && cur_res.empty()) cur_res = res;
+    }
+    if (!cur_res.empty()) gtk_combo_box_set_active_id(GTK_COMBO_BOX(disp_mode_combo_), cur_res.c_str());
+    else if (!out.modes.empty()) {
+      gtk_combo_box_set_active(GTK_COMBO_BOX(disp_mode_combo_), 0);
+      cur_res = out.modes.front().resolution();
+    }
+    disp_reloading_ = false;
+    if (!cur_res.empty()) populate_display_rates(out, cur_res);
+
+    const bool only_one = disp_outputs_.size() <= 1;
+    gtk_widget_set_sensitive(disp_enabled_check_, !only_one);
+    const bool en = out.active;
+    for (auto* w : {disp_primary_check_, disp_mode_combo_, disp_rate_combo_,
+                    disp_rotate_combo_, disp_x_spin_, disp_y_spin_}) {
+      gtk_widget_set_sensitive(w, en);
+    }
+  }
+
+  void refresh_displays() {
+    disp_reloading_ = true;
+    const char* prev_id_c = gtk_combo_box_get_active_id(GTK_COMBO_BOX(disp_output_combo_));
+    const std::string prev_id = prev_id_c ? prev_id_c : "";
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(disp_output_combo_));
+    disp_outputs_.clear();
+
+    std::string out, err;
+    if (!run_xrandr({"--query"}, out, err)) {
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_output_combo_), "", "xrandr unavailable");
+      gtk_combo_box_set_active(GTK_COMBO_BOX(disp_output_combo_), 0);
+      gtk_widget_set_sensitive(disp_apply_btn_, FALSE);
+      disp_reloading_ = false;
+      return;
+    }
+
+    for (auto& o : midnight::parse_xrandr_query(out)) {
+      if (o.connected) disp_outputs_.push_back(std::move(o));
+    }
+    if (disp_outputs_.empty()) {
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_output_combo_), "", "No connected displays");
+      gtk_combo_box_set_active(GTK_COMBO_BOX(disp_output_combo_), 0);
+      gtk_widget_set_sensitive(disp_apply_btn_, FALSE);
+      disp_reloading_ = false;
+      return;
+    }
+
+    gtk_widget_set_sensitive(disp_apply_btn_, TRUE);
+    for (const auto& o : disp_outputs_) {
+      std::string label = midnight::sanitize_display_text(o.name);
+      if (o.active) label += " (" + std::to_string(o.width) + "x" + std::to_string(o.height) + ")";
+      if (o.primary) label += " [primary]";
+      gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_output_combo_), o.name.c_str(), label.c_str());
+    }
+    disp_reloading_ = false;
+
+    if (!prev_id.empty()) gtk_combo_box_set_active_id(GTK_COMBO_BOX(disp_output_combo_), prev_id.c_str());
+    if (gtk_combo_box_get_active(GTK_COMBO_BOX(disp_output_combo_)) < 0) {
+      gtk_combo_box_set_active(GTK_COMBO_BOX(disp_output_combo_), 0);
+    }
+    if (const auto* sel = selected_display_output()) load_display_output_controls(*sel);
+  }
+
+  bool confirm_display_changes() {
+    auto* dialog = gtk_message_dialog_new(GTK_WINDOW(window_), GTK_DIALOG_MODAL,
+        GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "Keep these display settings?");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
+        "Reverting to previous display settings in 15 seconds.");
+    gtk_dialog_add_buttons(GTK_DIALOG(dialog), "_Revert", GTK_RESPONSE_CANCEL,
+        "_Keep Changes", GTK_RESPONSE_ACCEPT, nullptr);
+
+    struct Countdown {
+      GtkWidget* dlg;
+      int remaining{15};
+    } cd{dialog, 15};
+
+    const guint timer_id = g_timeout_add_seconds(1, +[](gpointer data) -> gboolean {
+      auto* c = static_cast<Countdown*>(data);
+      --c->remaining;
+      if (c->remaining <= 0) {
+        gtk_dialog_response(GTK_DIALOG(c->dlg), GTK_RESPONSE_CANCEL);
+        return G_SOURCE_REMOVE;
+      }
+      gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(c->dlg),
+          "Reverting to previous display settings in %d seconds.", c->remaining);
+      return G_SOURCE_CONTINUE;
+    }, &cd);
+
+    const int resp = gtk_dialog_run(GTK_DIALOG(dialog));
+    g_source_remove(timer_id);
+    gtk_widget_destroy(dialog);
+    return resp == GTK_RESPONSE_ACCEPT;
+  }
+
+  void display_page(GtkWidget* grid) {
+    auto* help = gtk_label_new("Configure screen resolution, refresh rate, rotation, and monitor position via RandR.");
+    gtk_label_set_line_wrap(GTK_LABEL(help), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(help), 0);
+    gtk_grid_attach(GTK_GRID(grid), help, 0, row_++, 2, 1);
+
+    disp_output_combo_ = gtk_combo_box_text_new();
+    add(grid, "Display output", disp_output_combo_);
+
+    disp_enabled_check_ = gtk_check_button_new_with_label("Enable this display");
+    gtk_grid_attach(GTK_GRID(grid), disp_enabled_check_, 0, row_++, 2, 1);
+
+    disp_primary_check_ = gtk_check_button_new_with_label("Set as primary display");
+    gtk_grid_attach(GTK_GRID(grid), disp_primary_check_, 0, row_++, 2, 1);
+
+    disp_mode_combo_ = gtk_combo_box_text_new();
+    add(grid, "Resolution", disp_mode_combo_);
+
+    disp_rate_combo_ = gtk_combo_box_text_new();
+    add(grid, "Refresh rate", disp_rate_combo_);
+
+    disp_rotate_combo_ = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_rotate_combo_), "normal", "Normal (0°)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_rotate_combo_), "left", "Left (90° CCW)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_rotate_combo_), "right", "Right (90° CW)");
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(disp_rotate_combo_), "inverted", "Inverted (180°)");
+    add(grid, "Rotation", disp_rotate_combo_);
+
+    auto* pos_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    disp_x_spin_ = gtk_spin_button_new_with_range(0, 32767, 1);
+    disp_y_spin_ = gtk_spin_button_new_with_range(0, 32767, 1);
+    gtk_box_pack_start(GTK_BOX(pos_box), gtk_label_new("X:"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pos_box), disp_x_spin_, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(pos_box), gtk_label_new("Y:"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pos_box), disp_y_spin_, TRUE, TRUE, 0);
+    add(grid, "Position", pos_box);
+
+    auto* btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    disp_apply_btn_ = gtk_button_new_with_label("Apply Display Settings");
+    auto* disp_refresh_btn = gtk_button_new_with_label("Refresh");
+    gtk_box_pack_start(GTK_BOX(btns), disp_apply_btn_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), disp_refresh_btn, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(grid), btns, 0, row_++, 2, 1);
+
+    g_signal_connect(disp_refresh_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      static_cast<Settings*>(data)->refresh_displays();
+    }), this);
+
+    g_signal_connect(disp_output_combo_, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      if (self->disp_reloading_) return;
+      if (const auto* sel = self->selected_display_output()) self->load_display_output_controls(*sel);
+    }), this);
+
+    g_signal_connect(disp_mode_combo_, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      if (self->disp_reloading_) return;
+      const char* res = gtk_combo_box_get_active_id(combo);
+      const auto* sel = self->selected_display_output();
+      if (sel && res && *res) self->populate_display_rates(*sel, res);
+    }), this);
+
+    g_signal_connect(disp_enabled_check_, "toggled", G_CALLBACK(+[](GtkToggleButton* b, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const bool en = gtk_toggle_button_get_active(b);
+      for (auto* w : {self->disp_primary_check_, self->disp_mode_combo_, self->disp_rate_combo_,
+                      self->disp_rotate_combo_, self->disp_x_spin_, self->disp_y_spin_}) {
+        gtk_widget_set_sensitive(w, en);
+      }
+    }), this);
+
+    g_signal_connect(disp_apply_btn_, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      auto* self = static_cast<Settings*>(data);
+      const auto* cur = self->selected_display_output();
+      if (!cur) return;
+
+      midnight::DisplayApplyRequest prev;
+      prev.output = cur->name;
+      prev.enabled = cur->active;
+      prev.primary = cur->primary;
+      prev.rotation = cur->rotation;
+      prev.x = cur->x;
+      prev.y = cur->y;
+      prev.set_position = cur->active;
+      for (const auto& m : cur->modes) {
+        if (m.current) {
+          prev.mode = m.resolution();
+          for (const auto& r : m.rates) {
+            if (r.current) { prev.rate = r.text; break; }
+          }
+          break;
+        }
+      }
+
+      midnight::DisplayApplyRequest next;
+      next.output = cur->name;
+      next.enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->disp_enabled_check_));
+      next.primary = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(self->disp_primary_check_));
+      const char* mode_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->disp_mode_combo_));
+      const char* rate_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->disp_rate_combo_));
+      const char* rot_id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(self->disp_rotate_combo_));
+      if (mode_id) next.mode = mode_id;
+      if (rate_id) next.rate = rate_id;
+      next.rotation = rot_id ? rot_id : "normal";
+      next.x = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(self->disp_x_spin_));
+      next.y = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(self->disp_y_spin_));
+      next.set_position = true;
+
+      auto args = midnight::build_xrandr_args(next);
+      if (!args) { self->fail(args.error()); return; }
+      std::string out;
+      std::string err;
+      if (!run_xrandr(*args, out, err)) {
+        self->fail("Could not apply display settings:\n" + err);
+        return;
+      }
+
+      if (!self->confirm_display_changes()) {
+        if (auto rev_args = midnight::build_xrandr_args(prev)) {
+          (void)run_xrandr(*rev_args, out, err);
+        }
+        self->refresh_displays();
+        gtk_label_set_text(GTK_LABEL(self->status_), "Display settings reverted.");
+      } else {
+        self->refresh_displays();
+        gtk_label_set_text(GTK_LABEL(self->status_),
+            ("Display settings applied to " + cur->name + ".").c_str());
+      }
+    }), this);
+
+    refresh_displays();
   }
 
   void shortcut_page(GtkWidget* grid) {
