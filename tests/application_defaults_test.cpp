@@ -60,6 +60,11 @@ int main() {
            "Exec=/usr/bin/true\nMimeType=inode/directory;\n";
   }
   {
+    std::ofstream out(apps / "midnightbsd-preview.desktop");
+    out << "[Desktop Entry]\nType=Application\nName=MidnightBSD Preview\n"
+           "Exec=/usr/bin/true\nMimeType=application/pdf;image/png;image/jpeg;\n";
+  }
+  {
     std::ofstream out(apps / "mimeinfo.cache");
     out << "[MIME Cache]\n"
            "x-scheme-handler/http=test-browser.desktop;\n"
@@ -85,6 +90,8 @@ int main() {
   const auto html_choices = app_default_choices(AppDefaultRole::html);
   const auto calendar_choices = app_default_choices(AppDefaultRole::calendar);
   const auto folder_choices = app_default_choices(AppDefaultRole::files);
+  const auto image_choices = app_default_choices(AppDefaultRole::images);
+  const auto pdf_choices = app_default_choices(AppDefaultRole::pdf);
   const auto terminal_choices = app_default_choices(AppDefaultRole::terminal);
   const auto contains = [](const auto& choices, const char* id) {
     return std::ranges::any_of(choices, [id](const auto& item) { return item.id == id; });
@@ -95,7 +102,15 @@ int main() {
       !contains(calendar_choices, "test-calendar.desktop") ||
       contains(calendar_choices, "test-text-editor.desktop") ||
       !contains(folder_choices, "org.midnightbsd.Workspace.Files.desktop") ||
+      !contains(image_choices, "midnightbsd-preview.desktop") ||
+      !contains(pdf_choices, "midnightbsd-preview.desktop") ||
       !contains(terminal_choices, "test-terminal.desktop")) return 2;
+  if (auto* sys_img = g_app_info_get_default_for_type("image/png", false)) {
+    g_object_unref(sys_img);
+  } else {
+    const auto default_img = current_app_default(AppDefaultRole::images);
+    if (!default_img || default_img->id != "midnightbsd-preview.desktop") return 2;
+  }
   const auto browser_applied = save_app_defaults({{AppDefaultRole::browser, "test-browser.desktop"}});
   if (!browser_applied || read(config / "midnightworkspace-mimeapps.list").find("text/html=") != std::string::npos)
     return 3;

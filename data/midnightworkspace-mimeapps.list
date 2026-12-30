@@ -1,0 +1,9 @@
+[Default Applications]
+application/pdf=midnightbsd-preview.desktop;
+image/png=midnightbsd-preview.desktop;
+image/jpeg=midnightbsd-preview.desktop;
+image/gif=midnightbsd-preview.desktop;
+image/svg+xml=midnightbsd-preview.desktop;
+image/webp=midnightbsd-preview.desktop;
+image/bmp=midnightbsd-preview.desktop;
+image/tiff=midnightbsd-preview.desktop;

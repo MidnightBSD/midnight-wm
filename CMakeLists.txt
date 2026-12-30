@@ -138,7 +138,7 @@ target_compile_definitions(midnightbsd-session PRIVATE
 install(TARGETS midnight-wm midnightbsd-search midnightbsd-calculator midnightbsd-calendar midnightbsd-preview midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS midnightbsd-net-helper midnightbsd-device-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
 install(FILES data/org.midnightbsd.workspace.network.policy data/org.midnightbsd.workspace.devices.policy DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
-install(FILES data/midnightbsd-settings.desktop data/midnightbsd-calculator.desktop data/midnightbsd-calendar.desktop data/midnightbsd-preview.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES data/midnightbsd-settings.desktop data/midnightbsd-calculator.desktop data/midnightbsd-calendar.desktop data/midnightbsd-preview.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop data/midnightworkspace-mimeapps.list DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/midnight-wm.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/xsessions)
 install(FILES data/config.ini data/MidnightBSDLogo.svg data/MidnightBSDLogo22x22.png
         DESTINATION ${CMAKE_INSTALL_DATADIR}/midnight-wm)
