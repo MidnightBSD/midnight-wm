@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "display_config.hpp"
 
+#include <filesystem>
 #include <iostream>
 
 using namespace midnight;
@@ -51,6 +52,25 @@ int main() {
   if (!check(!build_xrandr_args({.output = "bad;name"}).has_value(), "reject bad output name")) return 1;
   if (!check(!build_xrandr_args({.output = "eDP-1", .mode = "1920xbad"}).has_value(), "reject bad mode")) return 1;
   if (!check(!build_xrandr_args({.output = "eDP-1", .rotation = "upsidedown"}).has_value(), "reject bad rotation")) return 1;
+
+  const auto tmp_ini = std::filesystem::temp_directory_path() / "midnight_displays_test.ini";
+  std::error_code ec;
+  std::filesystem::remove(tmp_ini, ec);
+  if (!check(save_display_setting(DisplayApplyRequest{
+      .output = "eDP-1",
+      .enabled = true,
+      .primary = true,
+      .mode = "1920x1080",
+      .rate = "60.01",
+      .rotation = "normal",
+      .x = 0,
+      .y = 0,
+      .set_position = true,
+  }, tmp_ini).has_value(), "save display ini")) return 1;
+  auto loaded = load_saved_displays(tmp_ini);
+  if (!check(loaded && loaded->size() == 1 && (*loaded)[0].mode == "1920x1080" &&
+             (*loaded)[0].rate == "60.01" && (*loaded)[0].primary, "load display ini")) return 1;
+  std::filesystem::remove(tmp_ini, ec);
 
   return 0;
 }

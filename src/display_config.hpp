@@ -3,6 +3,7 @@
 #pragma once
 
 #include <expected>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -55,5 +56,13 @@ bool is_valid_output_name(std::string_view name);
 bool is_valid_rotation(std::string_view rotation);
 std::vector<DisplayOutput> parse_xrandr_query(std::string_view output);
 std::expected<std::vector<std::string>, std::string> build_xrandr_args(const DisplayApplyRequest& req);
+
+std::filesystem::path default_displays_config_path();
+std::expected<std::vector<DisplayApplyRequest>, std::string> load_saved_displays(
+    const std::filesystem::path& path = default_displays_config_path());
+std::expected<void, std::string> save_display_setting(
+    const DisplayApplyRequest& req,
+    const std::filesystem::path& path = default_displays_config_path());
+void apply_saved_displays(const std::filesystem::path& path = default_displays_config_path());
 
 }  // namespace midnight

@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "bluetooth_config.hpp"
 
+#include <glib.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <memory>
 #include <sstream>
 
 namespace midnight {
@@ -234,6 +237,69 @@ std::optional<int> parse_hccontrol_handle(std::string_view connection_list, std:
     }
   }
   return std::nullopt;
+}
+
+std::filesystem::path default_bluetooth_config_path() {
+  return std::filesystem::path(g_get_user_config_dir()) / "midnight-wm" / "bluetooth.ini";
+}
+
+std::expected<BluetoothPrefs, std::string> load_bluetooth_prefs(const std::filesystem::path& path) {
+  std::unique_ptr<GKeyFile, decltype(&g_key_file_free)> kf(g_key_file_new(), g_key_file_free);
+  GError* err = nullptr;
+  if (!g_key_file_load_from_file(kf.get(), path.c_str(), G_KEY_FILE_NONE, &err)) {
+    if (g_error_matches(err, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+      g_error_free(err);
+      return BluetoothPrefs{};
+    }
+    std::string msg = err ? err->message : "Cannot read bluetooth.ini";
+    g_clear_error(&err);
+    return std::unexpected(msg);
+  }
+
+  BluetoothPrefs prefs;
+  if (gchar* adapter = g_key_file_get_string(kf.get(), "Bluetooth", "adapter", nullptr)) {
+    if (is_valid_bt_node(adapter)) prefs.preferred_adapter = adapter;
+    g_free(adapter);
+  }
+  gsize len = 0;
+  if (gchar** addrs = g_key_file_get_string_list(kf.get(), "Bluetooth", "auto_connect", &len, nullptr)) {
+    for (gsize i = 0; i < len; ++i) {
+      if (is_valid_bd_addr(addrs[i])) prefs.auto_connect_addrs.emplace_back(addrs[i]);
+    }
+    g_strfreev(addrs);
+  }
+  return prefs;
+}
+
+std::expected<void, std::string> save_bluetooth_prefs(
+    const BluetoothPrefs& prefs, const std::filesystem::path& path) {
+  std::unique_ptr<GKeyFile, decltype(&g_key_file_free)> kf(g_key_file_new(), g_key_file_free);
+  (void)g_key_file_load_from_file(kf.get(), path.c_str(), G_KEY_FILE_KEEP_COMMENTS, nullptr);
+  if (is_valid_bt_node(prefs.preferred_adapter)) {
+    g_key_file_set_string(kf.get(), "Bluetooth", "adapter", prefs.preferred_adapter.c_str());
+  }
+  std::vector<const char*> ptrs;
+  for (const auto& a : prefs.auto_connect_addrs) {
+    if (is_valid_bd_addr(a)) ptrs.push_back(a.c_str());
+  }
+  g_key_file_set_string_list(kf.get(), "Bluetooth", "auto_connect",
+      ptrs.empty() ? nullptr : ptrs.data(), ptrs.size());
+
+  if (g_mkdir_with_parents(path.parent_path().c_str(), 0700) != 0)
+    return std::unexpected("Cannot create config directory");
+  gsize len = 0;
+  gchar* data = g_key_file_to_data(kf.get(), &len, nullptr);
+  GError* err = nullptr;
+  const gboolean ok = g_file_set_contents_full(path.c_str(), data, static_cast<gssize>(len),
+      static_cast<GFileSetContentsFlags>(G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE),
+      0600, &err);
+  g_free(data);
+  if (!ok) {
+    std::string msg = err ? err->message : "Cannot save bluetooth.ini";
+    g_clear_error(&err);
+    return std::unexpected(msg);
+  }
+  return {};
 }
 
 }  // namespace midnight
