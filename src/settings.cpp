@@ -133,12 +133,15 @@ class Settings {
     auto* shortcuts = page(notebook, "Keyboard shortcuts");
     row_ = 0;
     shortcut_page(shortcuts);
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
     auto* network = page(notebook, "Network");
     row_ = 0;
     network_page(network);
+#endif
     auto* display = page(notebook, "Display");
     row_ = 0;
     display_page(display);
+#if defined(__FreeBSD__) || defined(__MidnightBSD__)
     auto* sound = page(notebook, "Sound");
     row_ = 0;
     sound_page(sound);
@@ -149,6 +152,7 @@ class Settings {
       row_ = 0;
       bluetooth_page(bt, bt_adapters);
     }
+#endif
     auto* session = page(notebook, "Session");
     row_ = 0;
     checkbox(session, "_Restore folders at login", "Session", "restore_folders", false);
