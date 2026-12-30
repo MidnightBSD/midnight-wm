@@ -43,12 +43,29 @@ add_library(midnight_xsmp STATIC src/xsmp_properties.cpp)
 target_link_libraries(midnight_xsmp PUBLIC midnight_core PkgConfig::XSMP)
 target_compile_options(midnight_xsmp PRIVATE -Wall -Wextra -Wpedantic)
 
+pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(XTEST IMPORTED_TARGET xcb-xtest)
+if(PIPEWIRE_FOUND AND XTEST_FOUND)
+  add_executable(midnightbsd-portal-consent src/portal_consent.cpp)
+  target_include_directories(midnightbsd-portal-consent PRIVATE src)
+  target_link_libraries(midnightbsd-portal-consent PRIVATE PkgConfig::GTK3)
+  target_compile_options(midnightbsd-portal-consent PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
 add_executable(midnight-wm src/main.cpp src/x11.cpp src/shell.cpp src/clipboard.cpp src/dnd.cpp
   src/tray.cpp src/status_notifier.cpp src/status_panel.cpp src/dbus_menu.cpp
   src/dbus_menu_popup.cpp src/autostart.cpp src/notifications.cpp src/xsettings.cpp
   src/file_manager1.cpp src/keyring_session.cpp src/media_player.cpp src/desktop_services.cpp
+  $<$<BOOL:${PIPEWIRE_FOUND}>:$<$<BOOL:${XTEST_FOUND}>:src/portal_screencast.cpp>>
+  $<$<BOOL:${PIPEWIRE_FOUND}>:$<$<BOOL:${XTEST_FOUND}>:src/portal_capture.cpp>>
   src/compositor.cpp)
 target_link_libraries(midnight-wm PRIVATE midnight_core)
+if(PIPEWIRE_FOUND AND XTEST_FOUND)
+  target_link_libraries(midnight-wm PRIVATE PkgConfig::PIPEWIRE PkgConfig::XTEST)
+  target_compile_definitions(midnight-wm PRIVATE
+    MIDNIGHT_HAVE_PORTAL_MEDIA=1
+    MIDNIGHT_WM_PORTAL_CONSENT_PROGRAM="${CMAKE_INSTALL_FULL_LIBEXECDIR}/midnightbsd-portal-consent")
+endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(MidnightBSD|FreeBSD)$")
   target_link_libraries(midnight-wm PRIVATE util)
 endif()
@@ -152,14 +169,26 @@ target_compile_definitions(midnightbsd-session PRIVATE
   MIDNIGHT_WM_VERSION="${PROJECT_VERSION}"
   MIDNIGHT_WM_PROGRAM="${CMAKE_INSTALL_FULL_BINDIR}/midnight-wm")
 install(TARGETS midnight-wm midnightbsd-search midnightbsd-calculator midnightbsd-calendar midnightbsd-system-monitor midnightbsd-settings midnightbsd-session midnightbsd-open-folder RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(PIPEWIRE_FOUND AND XTEST_FOUND)
+  install(TARGETS midnightbsd-portal-consent RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
+endif()
 install(TARGETS midnightbsd-net-helper midnightbsd-device-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
 install(FILES data/org.midnightbsd.workspace.network.policy data/org.midnightbsd.workspace.devices.policy DESTINATION ${CMAKE_INSTALL_DATADIR}/polkit-1/actions)
 install(FILES data/midnightbsd-settings.desktop data/midnightbsd-calculator.desktop data/midnightbsd-calendar.desktop data/midnightbsd-system-monitor.desktop data/org.midnightbsd.Workspace.Files.desktop data/midnightworkspace-mimeapps.list DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 install(FILES data/midnight-wm.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/xsessions)
 install(FILES data/config.ini data/MidnightBSDLogo.svg data/MidnightBSDLogo22x22.png
         DESTINATION ${CMAKE_INSTALL_DATADIR}/midnight-wm)
-install(FILES data/midnight.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)
-install(FILES data/midnightworkspace-portals.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal)
+if(PIPEWIRE_FOUND AND XTEST_FOUND)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/midnight.portal
+    "[portal]\nDBusName=org.freedesktop.impl.portal.desktop.midnight\nInterfaces=org.freedesktop.impl.portal.Settings;org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.RemoteDesktop;\nUseIn=MidnightWorkspace;\n")
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/midnightworkspace-portals.conf
+    "[preferred]\ndefault=gtk;\norg.freedesktop.impl.portal.Settings=midnight;\norg.freedesktop.impl.portal.ScreenCast=midnight;\norg.freedesktop.impl.portal.RemoteDesktop=midnight;\norg.freedesktop.impl.portal.FileChooser=gtk;\norg.freedesktop.impl.portal.AppChooser=gtk;\n# OpenURI is implemented by the portal frontend using AppChooser.\n")
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/midnight.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/midnightworkspace-portals.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal)
+else()
+  install(FILES data/midnight.portal DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal/portals)
+  install(FILES data/midnightworkspace-portals.conf DESTINATION ${CMAKE_INSTALL_DATADIR}/xdg-desktop-portal)
+endif()
 install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/midnight-wm)
 install(FILES man/man1/midnight-wm.1 man/man1/midnightbsd-settings.1 man/man1/midnightbsd-search.1 man/man1/midnightbsd-calculator.1 man/man1/midnightbsd-calendar.1 man/man1/midnightbsd-system-monitor.1
               man/man1/midnightbsd-open-folder.1

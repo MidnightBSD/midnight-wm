@@ -202,6 +202,14 @@ int main(int argc, char** argv) {
       midnight::DesktopServices desktop_services(connection, shell.theme());
       midnight::ScreenShareRegistry screen_share;
       wm.set_screen_share(&screen_share);
+#ifdef MIDNIGHT_WM_PORTAL_CONSENT_PROGRAM
+      desktop_services.set_screen_share(
+          &screen_share,
+          [&wm]() {
+            return midnight::DesktopServices::ShareSourceQuery{wm.share_monitors(), wm.share_windows()};
+          },
+          MIDNIGHT_WM_PORTAL_CONSENT_PROGRAM);
+#endif
       shell.set_exit_handler([&] {
         if (!window_reporter.request_logout()) running = false;
         else shell.show_session_notice("Waiting for applications to save before logout.");
