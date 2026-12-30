@@ -435,7 +435,7 @@ std::expected<void, std::string> handle_set_interface(const std::map<std::string
   }
 
   if (auto r = run_checked("/usr/sbin/service", {"netif", "restart", iface}); !r) return r;
-  if (ipv6_mode == "auto") (void)run_program("/usr/sbin/rtsol", {iface});
+  if (ipv6_mode == "auto") (void)run_program("/sbin/rtsol", {iface});
   if (!dhcp || ipv6_mode == "static") (void)run_program("/usr/sbin/service", {"routing", "restart"});
   return {};
 }
