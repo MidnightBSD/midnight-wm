@@ -38,7 +38,9 @@ const char* primary_type(AppDefaultRole role) {
 std::vector<const char*> types(AppDefaultRole role) {
   switch (role) {
     case AppDefaultRole::browser: return {"x-scheme-handler/https", "x-scheme-handler/http"};
-    case AppDefaultRole::images: return {"image/png", "image/jpeg"};
+    case AppDefaultRole::images:
+      return {"image/png", "image/jpeg", "image/gif", "image/svg+xml",
+              "image/webp", "image/bmp", "image/tiff"};
     default: return {primary_type(role)};
   }
 }
@@ -180,7 +182,7 @@ const char* app_default_label(AppDefaultRole role) {
     case AppDefaultRole::terminal: return "Terminal";
     case AppDefaultRole::files: return "Folders";
     case AppDefaultRole::text: return "Text files";
-    case AppDefaultRole::images: return "Images (PNG/JPEG)";
+    case AppDefaultRole::images: return "Images";
     case AppDefaultRole::pdf: return "PDF files";
   }
   return "Application";
@@ -189,6 +191,11 @@ std::optional<AppDefaultChoice> current_app_default(AppDefaultRole role) {
   GAppInfo* app = role == AppDefaultRole::terminal ? preferred_terminal() :
                   role == AppDefaultRole::browser ? preferred_web_browser() :
                   g_app_info_get_default_for_type(primary_type(role), false);
+  if (!app && (role == AppDefaultRole::images || role == AppDefaultRole::pdf)) {
+    if (auto* preview = g_desktop_app_info_new("midnightbsd-preview.desktop")) {
+      app = G_APP_INFO(preview);
+    }
+  }
   auto result = choice_from_app(app);
   if (app) g_object_unref(app);
   return result;
@@ -215,6 +222,11 @@ std::vector<AppDefaultChoice> app_default_choices(AppDefaultRole role) {
   if (role == AppDefaultRole::files) {
     // A freshly installed desktop entry may not be in mimeinfo.cache yet.
     if (auto* app = g_desktop_app_info_new("org.midnightbsd.Workspace.Files.desktop")) {
+      add_choice(choices, G_APP_INFO(app));
+      g_object_unref(app);
+    }
+  } else if (role == AppDefaultRole::images || role == AppDefaultRole::pdf) {
+    if (auto* app = g_desktop_app_info_new("midnightbsd-preview.desktop")) {
       add_choice(choices, G_APP_INFO(app));
       g_object_unref(app);
     }

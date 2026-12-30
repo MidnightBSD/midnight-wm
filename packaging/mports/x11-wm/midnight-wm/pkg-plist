@@ -19,6 +19,7 @@ share/applications/midnightbsd-calendar.desktop
 share/applications/midnightbsd-preview.desktop
 share/applications/midnightbsd-settings.desktop
 share/applications/midnightbsd-system-monitor.desktop
+share/applications/midnightworkspace-mimeapps.list
 share/applications/org.midnightbsd.Workspace.Files.desktop
 share/man/man1/midnight-wm.1.gz
 share/man/man1/midnightbsd-calculator.1.gz
