@@ -1,0 +1,44 @@
+.\" Copyright (c) 2026 Lucas Holt
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 29, 2026
+.Dt MIDNIGHTBSD-PREVIEW 1
+.Os
+.Sh NAME
+.Nm midnightbsd-preview
+.Nd image, PDF, and text viewer for Midnight Workspace
+.Sh SYNOPSIS
+.Nm
+.Op Fl -version
+.Op Fl h | Fl -help
+.Op Fl -display Ns = Ns Ar display
+.Op Ar file
+.Sh DESCRIPTION
+.Nm
+opens the GTK 3 MidnightBSD Preview window for viewing raster/SVG images,
+PDF documents, and plain text or source files.
+.Pp
+Images support fit-to-window scaling, zoom, 90-degree rotation, and
+header-dimension validation before decoding.
+PDF documents render via Poppler with page navigation and zoom controls.
+Use the toolbar or Left/Right arrow keys to step through supported files
+in the same directory.
+.Pp
+Options:
+.Bl -tag -width Ds
+.It Fl -version
+Print the version and exit.
+.It Fl h , Fl -help
+Show available GTK options and exit.
+.It Fl -display Ns = Ns Ar display
+Select the X display.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width Ds
+.It Ev DISPLAY , XAUTHORITY
+Select and authenticate to the X server.
+.El
+.Sh SEE ALSO
+.Xr midnight-wm 1 ,
+.Xr midnightbsd-settings 1
+.Sh AUTHORS
+.An Lucas Holt
