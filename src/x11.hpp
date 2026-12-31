@@ -9,6 +9,7 @@
 #include "screen_share.hpp"
 #include "shortcuts.hpp"
 
+#include <sys/types.h>
 #include <cstdint>
 #include <chrono>
 #include <array>
@@ -103,7 +104,9 @@ private:
     xcb_window_t transient_for{};
     xcb_atom_t monitor_name{};
     xcb_size_hints_t size_hints{};
+    std::optional<pid_t> pid;
     std::string title;
+    std::string icon_title;
   };
   using Monitor = DisplayMonitor;
   struct Dock {
@@ -143,6 +146,8 @@ private:
   void map(xcb_window_t client, bool activate = true);
   void focus(xcb_window_t client, xcb_timestamp_t time = XCB_CURRENT_TIME);
   void update_icccm_hints(Frame& frame);
+  void update_pid(Frame& frame);
+  void set_unresponsive_properties(const Frame& frame);
   void sync_compositor_hints(const Frame& frame);
   void constrain_size(const Frame& frame, std::uint16_t& width, std::uint16_t& height) const;
   void fit_dialog(Frame& frame);

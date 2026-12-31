@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,12 @@ class X11Client:
         self.lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
         self.lib.XInternAtom.restype = ctypes.c_ulong
+        self.lib.XSetWMProtocols.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.c_int,
+        ]
         self.lib.XChangeProperty.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -127,6 +134,39 @@ class X11Client:
             ctypes.byref(val),
             1,
         )
+        self.lib.XFlush(self.dpy)
+
+    def set_utf8_prop(self, win: int, prop: str, text: str) -> None:
+        data = text.encode("utf-8")
+        self.lib.XChangeProperty(
+            self.dpy,
+            win,
+            self.atom(prop),
+            self.atom("UTF8_STRING"),
+            8,
+            0,
+            data,
+            len(data),
+        )
+        self.lib.XFlush(self.dpy)
+
+    def set_string_prop(self, win: int, prop: str, text: str) -> None:
+        data = text.encode("latin-1")
+        self.lib.XChangeProperty(
+            self.dpy,
+            win,
+            self.atom(prop),
+            31,  # XA_STRING
+            8,
+            0,
+            data,
+            len(data),
+        )
+        self.lib.XFlush(self.dpy)
+
+    def set_protocols(self, win: int, names: list[str]) -> None:
+        arr = (ctypes.c_ulong * len(names))(*(self.atom(n) for n in names))
+        self.lib.XSetWMProtocols(self.dpy, win, arr, len(names))
         self.lib.XFlush(self.dpy)
 
     def map_window(self, win: int) -> None:
@@ -248,6 +288,9 @@ def main() -> int:
             "_NET_WM_WINDOW_TYPE_DND",
             "_NET_WM_WINDOW_OPACITY",
             "_NET_WM_BYPASS_COMPOSITOR",
+            "_NET_WM_ICON_NAME",
+            "_NET_WM_VISIBLE_ICON_NAME",
+            "_NET_WM_PID",
         ]
         wait_until(
             lambda: all(atom in xprop(env) for atom in expected_supported),
@@ -331,10 +374,46 @@ def main() -> int:
         time.sleep(0.25)
         assert x11.parent_of(tooltip) == x11.root, "tooltip should remain parented to root"
 
+        # 7. Unresponsive _NET_WM_PING sets _NET_WM_VISIBLE_NAME & _NET_WM_VISIBLE_ICON_NAME,
+        # and _NET_CLOSE_WINDOW force-quits via _NET_WM_PID + WM_CLIENT_MACHINE.
+        hung_child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        hung_x11 = X11Client(display)
+        try:
+            hung = hung_x11.create_window(140, 140, 220, 120)
+            hung_x11.set_utf8_prop(hung, "_NET_WM_NAME", "Hung App")
+            hung_x11.set_utf8_prop(hung, "_NET_WM_ICON_NAME", "Hung")
+            hung_x11.set_cardinal_prop(hung, "_NET_WM_PID", hung_child.pid)
+            hung_x11.set_string_prop(hung, "WM_CLIENT_MACHINE", socket.gethostname())
+            hung_x11.set_protocols(hung, ["WM_DELETE_WINDOW", "_NET_WM_PING"])
+            hung_x11.map_window(hung)
+
+            wait_until(
+                lambda: "Hung App (Not responding)" in xprop(env, hung)
+                and "Hung (Not responding)" in xprop(env, hung),
+                timeout=8.0,
+                desc="unresponsive _NET_WM_VISIBLE_NAME and _NET_WM_VISIBLE_ICON_NAME",
+            )
+
+            x11.send_client_message(hung, "_NET_CLOSE_WINDOW", [0, 1, 0, 0, 0])
+            wait_until(
+                lambda: hung_child.poll() is not None,
+                timeout=4.0,
+                desc="force quit of unresponsive client via _NET_WM_PID",
+            )
+        finally:
+            hung_x11.dpy = None  # Killed by WM via xcb_kill_client
+            if hung_child.poll() is None:
+                hung_child.kill()
+                hung_child.wait(timeout=2)
+
         x11.destroy_window(tooltip)
         x11.destroy_window(notif)
         x11.destroy_window(win)
-        print("PASS: EWMH sticky, notification/tooltip types, opacity, and bypass_compositor verified")
+        print("PASS: EWMH sticky, notification/tooltip types, opacity, bypass_compositor, icon_name, and pid force-quit verified")
         return 0
     finally:
         if x11 is not None:
