@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -30,6 +31,7 @@
 #include <memory>
 #include <set>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 namespace midnight {
@@ -105,7 +107,10 @@ X11WindowManager::~X11WindowManager() {
     xcb_delete_property(connection_, client, atom("_NET_WM_ALLOWED_ACTIONS"));
     xcb_delete_property(connection_, client, atom("_NET_WM_FULLSCREEN_MONITORS"));
     if (frame.sync_query) xcb_discard_reply(connection_, frame.sync_query);
-    if (frame.unresponsive) xcb_delete_property(connection_, client, atom("_NET_WM_VISIBLE_NAME"));
+    if (frame.unresponsive) {
+      xcb_delete_property(connection_, client, atom("_NET_WM_VISIBLE_NAME"));
+      xcb_delete_property(connection_, client, atom("_NET_WM_VISIBLE_ICON_NAME"));
+    }
     xcb_reparent_window(connection_, client, screen_->root, frame.x, frame.y);
     xcb_change_save_set(connection_, XCB_SET_MODE_DELETE, client);
     xcb_destroy_window(connection_, frame.frame);
@@ -525,6 +530,7 @@ void X11WindowManager::set_root_properties() {
   for (const auto* key : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
                           "_NET_CLIENT_LIST_STACKING",
                           "_NET_ACTIVE_WINDOW", "_NET_CLOSE_WINDOW", "_NET_WM_ICON", "_NET_WM_NAME", "_NET_WM_VISIBLE_NAME",
+                          "_NET_WM_ICON_NAME", "_NET_WM_VISIBLE_ICON_NAME", "_NET_WM_PID",
                           "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN",
                           "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ",
                           "_NET_WM_STATE_SHADED", "_NET_WM_ACTION_SHADE",
@@ -542,15 +548,18 @@ void X11WindowManager::set_root_properties() {
                           "_NET_RESTACK_WINDOW", "_NET_WM_FULLSCREEN_MONITORS",
                           "_NET_NUMBER_OF_DESKTOPS", "_NET_CURRENT_DESKTOP", "_NET_WORKAREA",
                           "_NET_WM_DESKTOP", "_NET_SHOWING_DESKTOP", "_NET_DESKTOP_NAMES",
-                          "_NET_DESKTOP_VIEWPORT", "_NET_DESKTOP_LAYOUT", "_NET_WM_PING",
-                          "_NET_DESKTOP_GEOMETRY", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP",
+                          "_NET_DESKTOP_VIEWPORT", "_NET_DESKTOP_LAYOUT", "_NET_VIRTUAL_ROOTS",
+                          "_NET_WM_PING", "_NET_WM_FULL_PLACEMENT",
+                          "_NET_DESKTOP_GEOMETRY", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL",
+                          "_NET_WM_WINDOW_TYPE_DESKTOP",
                           "_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_WINDOW_TYPE_DIALOG",
                           "_NET_WM_WINDOW_TYPE_UTILITY", "_NET_WM_WINDOW_TYPE_TOOLBAR",
                           "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_SPLASH",
                           "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_TOOLTIP",
                           "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
                           "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_WINDOW_TYPE_DND",
-                          "_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR",
+                          "_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR", "_NET_WM_OPAQUE_REGION",
+                          "_GTK_FRAME_EXTENTS",
                           "_NET_WM_STRUT", "_NET_WM_STRUT_PARTIAL"})
     supported.push_back(atom(key));
   if (sync_available_) {
@@ -572,6 +581,8 @@ void X11WindowManager::set_root_properties() {
   const std::array<std::uint32_t, desktop_count_ * 2> viewports{};
   xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, screen_->root, atom("_NET_DESKTOP_VIEWPORT"),
                       XCB_ATOM_CARDINAL, 32, viewports.size(), viewports.data());
+  xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, screen_->root, atom("_NET_VIRTUAL_ROOTS"),
+                      XCB_ATOM_WINDOW, 32, 0, nullptr);
   update_geometry_properties();
   refresh_desktop_layout();
 }
@@ -872,9 +883,7 @@ void X11WindowManager::tick() {
     if (!frame.supports_ping || !frame.mapped) continue;
     if (frame.ping_time && now >= frame.ping_deadline && !frame.unresponsive) {
       frame.unresponsive = true;
-      const auto visible_name = frame.title + " (Not responding)";
-      xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, client, atom("_NET_WM_VISIBLE_NAME"),
-                          atom("UTF8_STRING"), 8, visible_name.size(), visible_name.data());
+      set_unresponsive_properties(frame);
       draw_frame(frame);
       update_tasks();
     }
@@ -1039,6 +1048,7 @@ void X11WindowManager::manage(xcb_window_t window) {
   frame.width = geometry->width;
   frame.height = geometry->height;
   update_icccm_hints(frame);
+  update_gtk_frame_extents(frame);
   initialize_sync(frame);
   if (role_type == atom("_NET_WM_WINDOW_TYPE_SPLASH")) frame.role = WindowRole::splash;
   else if (role_type == atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")) {
@@ -1111,6 +1121,7 @@ void X11WindowManager::manage(xcb_window_t window) {
                   XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, XCB_WINDOW_NONE,
                   XCB_CURSOR_NONE, XCB_BUTTON_INDEX_ANY, XCB_MOD_MASK_ANY);
   update_title(frame);
+  update_pid(frame);
   update_icon(frame);
   sync_compositor_hints(frame);
   frame_to_client_[frame.frame] = window;
@@ -1139,7 +1150,10 @@ void X11WindowManager::unmanage(xcb_window_t client, bool destroyed) {
                         frame.y + (decorated(frame) ? title_height_pixels() : 0));
     xcb_change_save_set(connection_, XCB_SET_MODE_DELETE, client);
     xcb_delete_property(connection_, client, atom("WM_STATE"));
-    if (frame.unresponsive) xcb_delete_property(connection_, client, atom("_NET_WM_VISIBLE_NAME"));
+    if (frame.unresponsive) {
+      xcb_delete_property(connection_, client, atom("_NET_WM_VISIBLE_NAME"));
+      xcb_delete_property(connection_, client, atom("_NET_WM_VISIBLE_ICON_NAME"));
+    }
     xcb_delete_property(connection_, client, atom("_NET_WM_DESKTOP"));
     xcb_delete_property(connection_, client, atom("_NET_WM_STATE"));
     xcb_delete_property(connection_, client, atom("_NET_WM_ALLOWED_ACTIONS"));
@@ -1410,9 +1424,63 @@ void X11WindowManager::restack_layers(bool force) {
 void X11WindowManager::update_tasks() {
   std::vector<Task> tasks;
   for (auto& [client, frame] : frames_)
-    if (!frame.skip_taskbar && (frame.desktop == current_desktop_ || frame.desktop == all_desktops_))
-      tasks.push_back({client, frame.title + (frame.unresponsive ? " (Not responding)" : ""), client == active_, frame.attention || frame.urgent, frame.icon});
+    if (!frame.skip_taskbar && (frame.desktop == current_desktop_ || frame.desktop == all_desktops_)) {
+      const auto& label_title =
+          (frame.minimized && !frame.icon_title.empty()) ? frame.icon_title : frame.title;
+      tasks.push_back({client, label_title + (frame.unresponsive ? " (Not responding)" : ""),
+                       client == active_, frame.attention || frame.urgent, frame.icon});
+    }
   shell_.set_tasks(std::move(tasks));
+}
+
+void X11WindowManager::update_pid(Frame& frame) {
+  frame.pid.reset();
+  const auto pid_value = cardinal(frame.client, atom("_NET_WM_PID"), XCB_ATOM_CARDINAL);
+  if (!pid_value || *pid_value <= 1) return;
+  const auto pid = static_cast<pid_t>(*pid_value);
+  if (pid <= 1 || pid == getpid()) return;
+  auto cookie = xcb_get_property(connection_, 0, frame.client, XCB_ATOM_WM_CLIENT_MACHINE,
+                                 XCB_GET_PROPERTY_TYPE_ANY, 0, 256);
+  Reply<xcb_get_property_reply_t> reply(xcb_get_property_reply(connection_, cookie, nullptr), std::free);
+  if (!reply || !xcb_get_property_value_length(reply.get())) return;
+  const std::string machine(static_cast<const char*>(xcb_get_property_value(reply.get())),
+                            static_cast<std::size_t>(xcb_get_property_value_length(reply.get())));
+  std::array<char, 256> host{};
+  if (gethostname(host.data(), host.size() - 1) != 0) return;
+  host.back() = '\0';
+  if (machine == host.data()) frame.pid = pid;
+}
+
+void X11WindowManager::set_unresponsive_properties(const Frame& frame) {
+  if (frame.unresponsive) {
+    const auto visible_name = frame.title + " (Not responding)";
+    xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.client, atom("_NET_WM_VISIBLE_NAME"),
+                        atom("UTF8_STRING"), 8, visible_name.size(), visible_name.data());
+    if (!frame.icon_title.empty()) {
+      const auto visible_icon_name = frame.icon_title + " (Not responding)";
+      xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.client,
+                          atom("_NET_WM_VISIBLE_ICON_NAME"), atom("UTF8_STRING"), 8,
+                          visible_icon_name.size(), visible_icon_name.data());
+    } else {
+      xcb_delete_property(connection_, frame.client, atom("_NET_WM_VISIBLE_ICON_NAME"));
+    }
+  } else {
+    xcb_delete_property(connection_, frame.client, atom("_NET_WM_VISIBLE_NAME"));
+    xcb_delete_property(connection_, frame.client, atom("_NET_WM_VISIBLE_ICON_NAME"));
+  }
+}
+
+void X11WindowManager::update_gtk_frame_extents(Frame& frame) {
+  frame.gtk_extents = {};
+  const auto cookie = xcb_get_property(connection_, 0, frame.client, atom("_GTK_FRAME_EXTENTS"),
+                                       XCB_ATOM_CARDINAL, 0, 4);
+  Reply<xcb_get_property_reply_t> reply(xcb_get_property_reply(connection_, cookie, nullptr), std::free);
+  if (!reply || reply->type != XCB_ATOM_CARDINAL || reply->format != 32 ||
+      reply->bytes_after || xcb_get_property_value_length(reply.get()) != 16)
+    return;
+  const auto* values = static_cast<const std::uint32_t*>(xcb_get_property_value(reply.get()));
+  for (std::size_t i = 0; i < 4; ++i)
+    frame.gtk_extents[i] = static_cast<int>(std::min<std::uint32_t>(values[i], 256));
 }
 
 void X11WindowManager::sync_compositor_hints(const Frame& frame) {
@@ -1425,6 +1493,32 @@ void X11WindowManager::sync_compositor_hints(const Frame& frame) {
     } else {
       xcb_delete_property(connection_, frame.frame, prop);
     }
+  }
+  const auto opaque_prop = atom("_NET_WM_OPAQUE_REGION");
+  const auto cookie = xcb_get_property(connection_, 0, frame.client, opaque_prop,
+                                       XCB_ATOM_CARDINAL, 0, 4096);
+  Reply<xcb_get_property_reply_t> reply(xcb_get_property_reply(connection_, cookie, nullptr), std::free);
+  const auto count = reply ? xcb_get_property_value_length(reply.get()) / 4 : 0;
+  if (reply && reply->type == XCB_ATOM_CARDINAL && reply->format == 32 &&
+      !reply->bytes_after && count > 0 && count % 4 == 0) {
+    const auto* raw = static_cast<const std::uint32_t*>(xcb_get_property_value(reply.get()));
+    std::vector<std::uint32_t> regions(raw, raw + count);
+    if (decorated(frame)) {
+      const auto dx = static_cast<std::uint32_t>(std::max(0, border_pixels()));
+      const auto dy = static_cast<std::uint32_t>(std::max(0, title_height_pixels()));
+      for (int i = 0; i < count; i += 4) {
+        regions[i] = regions[i] <= std::numeric_limits<std::uint32_t>::max() - dx
+                         ? regions[i] + dx
+                         : std::numeric_limits<std::uint32_t>::max();
+        regions[i + 1] = regions[i + 1] <= std::numeric_limits<std::uint32_t>::max() - dy
+                             ? regions[i + 1] + dy
+                             : std::numeric_limits<std::uint32_t>::max();
+      }
+    }
+    xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.frame, opaque_prop,
+                        XCB_ATOM_CARDINAL, 32, regions.size(), regions.data());
+  } else {
+    xcb_delete_property(connection_, frame.frame, opaque_prop);
   }
 }
 
@@ -1463,11 +1557,9 @@ void X11WindowManager::update_title(Frame& frame) {
   frame.title = read(atom("_NET_WM_NAME"), atom("UTF8_STRING"));
   if (frame.title.empty()) frame.title = read(XCB_ATOM_WM_NAME, XCB_GET_PROPERTY_TYPE_ANY);
   if (frame.title.empty()) frame.title = "Untitled";
-  if (frame.unresponsive) {
-    const auto visible_name = frame.title + " (Not responding)";
-    xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.client, atom("_NET_WM_VISIBLE_NAME"),
-                        atom("UTF8_STRING"), 8, visible_name.size(), visible_name.data());
-  }
+  frame.icon_title = read(atom("_NET_WM_ICON_NAME"), atom("UTF8_STRING"));
+  if (frame.icon_title.empty()) frame.icon_title = read(XCB_ATOM_WM_ICON_NAME, XCB_GET_PROPERTY_TYPE_ANY);
+  if (frame.unresponsive) set_unresponsive_properties(frame);
 }
 
 void X11WindowManager::draw_frame(Frame& frame) {
@@ -1677,7 +1769,14 @@ void X11WindowManager::end_drag(bool cancel) {
 void X11WindowManager::close(xcb_window_t client) {
   // Only managed clients may be closed. KillClient on any other XID (a frame,
   // the panel, or the support window) would end this process's connection.
-  if (!frames_.contains(client)) return;
+  auto it = frames_.find(client);
+  if (it == frames_.end()) return;
+  if (it->second.unresponsive) {
+    const auto pid = it->second.pid;
+    xcb_kill_client(connection_, client);
+    if (pid && *pid > 1 && *pid != getpid()) ::kill(*pid, SIGTERM);
+    return;
+  }
   auto cookie = xcb_get_property(connection_, 0, client, atom("WM_PROTOCOLS"), XCB_ATOM_ATOM, 0, 32);
   Reply<xcb_get_property_reply_t> reply(xcb_get_property_reply(connection_, cookie, nullptr), std::free);
   const auto deletion = atom("WM_DELETE_WINDOW");
@@ -1710,12 +1809,14 @@ void X11WindowManager::update_maximized_geometry(Frame& frame) {
   const auto area = workarea_for(monitor_for(frame));
   const bool has_decoration = decorated(frame);
   if (frame.maximized_horz) {
-    frame.x = area.x;
-    frame.width = std::max(1, area.width - (has_decoration ? 2 * border_pixels() : 0));
+    frame.x = area.x - frame.gtk_extents[0];
+    frame.width = std::max(1, area.width - (has_decoration ? 2 * border_pixels() : 0) +
+                                  frame.gtk_extents[0] + frame.gtk_extents[1]);
   }
   if (frame.maximized_vert) {
-    frame.y = area.y;
-    frame.height = std::max(1, area.height - (has_decoration ? title_height_pixels() + border_pixels() : 0));
+    frame.y = area.y - frame.gtk_extents[2];
+    frame.height = std::max(1, area.height - (has_decoration ? title_height_pixels() + border_pixels() : 0) +
+                                   frame.gtk_extents[2] + frame.gtk_extents[3]);
   }
   resize_frame(frame);
 }
@@ -2119,14 +2220,23 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
         (e->atom == atom("_NET_WM_STRUT_PARTIAL") || e->atom == atom("_NET_WM_STRUT")))
       refresh_dock(e->window);
     if (auto it = frames_.find(e->window); it != frames_.end()) {
-      if (e->atom == atom("_NET_WM_NAME") || e->atom == XCB_ATOM_WM_NAME) {
+      if (e->atom == atom("_NET_WM_NAME") || e->atom == XCB_ATOM_WM_NAME ||
+          e->atom == atom("_NET_WM_ICON_NAME") || e->atom == XCB_ATOM_WM_ICON_NAME) {
         update_title(it->second); draw_frame(it->second); update_tasks();
+      } else if (e->atom == atom("_NET_WM_PID") || e->atom == XCB_ATOM_WM_CLIENT_MACHINE) {
+        update_pid(it->second);
       } else if (e->atom == atom("_NET_WM_ICON") || e->atom == XCB_ATOM_WM_CLASS) {
         update_icon(it->second);
         draw_frame(it->second);
         update_tasks();
-      } else if (e->atom == atom("_NET_WM_WINDOW_OPACITY") || e->atom == atom("_NET_WM_BYPASS_COMPOSITOR")) {
+      } else if (e->atom == atom("_NET_WM_WINDOW_OPACITY") ||
+                 e->atom == atom("_NET_WM_BYPASS_COMPOSITOR") ||
+                 e->atom == atom("_NET_WM_OPAQUE_REGION")) {
         sync_compositor_hints(it->second);
+      } else if (e->atom == atom("_GTK_FRAME_EXTENTS")) {
+        update_gtk_frame_extents(it->second);
+        if (!it->second.fullscreen && (it->second.maximized_horz || it->second.maximized_vert))
+          update_maximized_geometry(it->second);
       } else if (e->atom == XCB_ATOM_WM_NORMAL_HINTS || e->atom == XCB_ATOM_WM_HINTS ||
                  e->atom == atom("WM_PROTOCOLS") || e->atom == XCB_ATOM_WM_TRANSIENT_FOR) {
         update_icccm_hints(it->second);
@@ -2298,6 +2408,11 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
     else if (e->type == atom("_NET_CURRENT_DESKTOP")) set_current_desktop(e->data.data32[0]);
     else if (e->type == atom("_NET_SHOWING_DESKTOP") && e->data.data32[0] <= 1)
       set_showing_desktop(e->data.data32[0] != 0);
+    else if (e->type == atom("_NET_DESKTOP_VIEWPORT")) {
+      const std::array<std::uint32_t, desktop_count_ * 2> viewports{};
+      xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, screen_->root, atom("_NET_DESKTOP_VIEWPORT"),
+                          XCB_ATOM_CARDINAL, 32, viewports.size(), viewports.data());
+    }
     else if (e->type == atom("_NET_WM_DESKTOP")) {
       if (auto it = frames_.find(e->window); it != frames_.end())
         set_window_desktop(it->second, e->data.data32[0]);
@@ -2307,7 +2422,7 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
           it->second.ping_time && it->second.ping_time == e->data.data32[1]) {
         it->second.ping_time = 0;
         it->second.unresponsive = false;
-        xcb_delete_property(connection_, it->first, atom("_NET_WM_VISIBLE_NAME"));
+        set_unresponsive_properties(it->second);
         draw_frame(it->second);
         update_tasks();
       }
