@@ -548,15 +548,18 @@ void X11WindowManager::set_root_properties() {
                           "_NET_RESTACK_WINDOW", "_NET_WM_FULLSCREEN_MONITORS",
                           "_NET_NUMBER_OF_DESKTOPS", "_NET_CURRENT_DESKTOP", "_NET_WORKAREA",
                           "_NET_WM_DESKTOP", "_NET_SHOWING_DESKTOP", "_NET_DESKTOP_NAMES",
-                          "_NET_DESKTOP_VIEWPORT", "_NET_DESKTOP_LAYOUT", "_NET_WM_PING",
-                          "_NET_DESKTOP_GEOMETRY", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP",
+                          "_NET_DESKTOP_VIEWPORT", "_NET_DESKTOP_LAYOUT", "_NET_VIRTUAL_ROOTS",
+                          "_NET_WM_PING", "_NET_WM_FULL_PLACEMENT",
+                          "_NET_DESKTOP_GEOMETRY", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL",
+                          "_NET_WM_WINDOW_TYPE_DESKTOP",
                           "_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_WINDOW_TYPE_DIALOG",
                           "_NET_WM_WINDOW_TYPE_UTILITY", "_NET_WM_WINDOW_TYPE_TOOLBAR",
                           "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_SPLASH",
                           "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_TOOLTIP",
                           "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
                           "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_WINDOW_TYPE_DND",
-                          "_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR",
+                          "_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR", "_NET_WM_OPAQUE_REGION",
+                          "_GTK_FRAME_EXTENTS",
                           "_NET_WM_STRUT", "_NET_WM_STRUT_PARTIAL"})
     supported.push_back(atom(key));
   if (sync_available_) {
@@ -578,6 +581,8 @@ void X11WindowManager::set_root_properties() {
   const std::array<std::uint32_t, desktop_count_ * 2> viewports{};
   xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, screen_->root, atom("_NET_DESKTOP_VIEWPORT"),
                       XCB_ATOM_CARDINAL, 32, viewports.size(), viewports.data());
+  xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, screen_->root, atom("_NET_VIRTUAL_ROOTS"),
+                      XCB_ATOM_WINDOW, 32, 0, nullptr);
   update_geometry_properties();
   refresh_desktop_layout();
 }
@@ -1043,6 +1048,7 @@ void X11WindowManager::manage(xcb_window_t window) {
   frame.width = geometry->width;
   frame.height = geometry->height;
   update_icccm_hints(frame);
+  update_gtk_frame_extents(frame);
   initialize_sync(frame);
   if (role_type == atom("_NET_WM_WINDOW_TYPE_SPLASH")) frame.role = WindowRole::splash;
   else if (role_type == atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")) {
@@ -1464,6 +1470,19 @@ void X11WindowManager::set_unresponsive_properties(const Frame& frame) {
   }
 }
 
+void X11WindowManager::update_gtk_frame_extents(Frame& frame) {
+  frame.gtk_extents = {};
+  const auto cookie = xcb_get_property(connection_, 0, frame.client, atom("_GTK_FRAME_EXTENTS"),
+                                       XCB_ATOM_CARDINAL, 0, 4);
+  Reply<xcb_get_property_reply_t> reply(xcb_get_property_reply(connection_, cookie, nullptr), std::free);
+  if (!reply || reply->type != XCB_ATOM_CARDINAL || reply->format != 32 ||
+      reply->bytes_after || xcb_get_property_value_length(reply.get()) != 16)
+    return;
+  const auto* values = static_cast<const std::uint32_t*>(xcb_get_property_value(reply.get()));
+  for (std::size_t i = 0; i < 4; ++i)
+    frame.gtk_extents[i] = static_cast<int>(std::min<std::uint32_t>(values[i], 256));
+}
+
 void X11WindowManager::sync_compositor_hints(const Frame& frame) {
   for (const auto* prop_name : {"_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR"}) {
     const auto prop = atom(prop_name);
@@ -1474,6 +1493,32 @@ void X11WindowManager::sync_compositor_hints(const Frame& frame) {
     } else {
       xcb_delete_property(connection_, frame.frame, prop);
     }
+  }
+  const auto opaque_prop = atom("_NET_WM_OPAQUE_REGION");
+  const auto cookie = xcb_get_property(connection_, 0, frame.client, opaque_prop,
+                                       XCB_ATOM_CARDINAL, 0, 4096);
+  Reply<xcb_get_property_reply_t> reply(xcb_get_property_reply(connection_, cookie, nullptr), std::free);
+  const auto count = reply ? xcb_get_property_value_length(reply.get()) / 4 : 0;
+  if (reply && reply->type == XCB_ATOM_CARDINAL && reply->format == 32 &&
+      !reply->bytes_after && count > 0 && count % 4 == 0) {
+    const auto* raw = static_cast<const std::uint32_t*>(xcb_get_property_value(reply.get()));
+    std::vector<std::uint32_t> regions(raw, raw + count);
+    if (decorated(frame)) {
+      const auto dx = static_cast<std::uint32_t>(std::max(0, border_pixels()));
+      const auto dy = static_cast<std::uint32_t>(std::max(0, title_height_pixels()));
+      for (int i = 0; i < count; i += 4) {
+        regions[i] = regions[i] <= std::numeric_limits<std::uint32_t>::max() - dx
+                         ? regions[i] + dx
+                         : std::numeric_limits<std::uint32_t>::max();
+        regions[i + 1] = regions[i + 1] <= std::numeric_limits<std::uint32_t>::max() - dy
+                             ? regions[i + 1] + dy
+                             : std::numeric_limits<std::uint32_t>::max();
+      }
+    }
+    xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.frame, opaque_prop,
+                        XCB_ATOM_CARDINAL, 32, regions.size(), regions.data());
+  } else {
+    xcb_delete_property(connection_, frame.frame, opaque_prop);
   }
 }
 
@@ -1764,12 +1809,14 @@ void X11WindowManager::update_maximized_geometry(Frame& frame) {
   const auto area = workarea_for(monitor_for(frame));
   const bool has_decoration = decorated(frame);
   if (frame.maximized_horz) {
-    frame.x = area.x;
-    frame.width = std::max(1, area.width - (has_decoration ? 2 * border_pixels() : 0));
+    frame.x = area.x - frame.gtk_extents[0];
+    frame.width = std::max(1, area.width - (has_decoration ? 2 * border_pixels() : 0) +
+                                  frame.gtk_extents[0] + frame.gtk_extents[1]);
   }
   if (frame.maximized_vert) {
-    frame.y = area.y;
-    frame.height = std::max(1, area.height - (has_decoration ? title_height_pixels() + border_pixels() : 0));
+    frame.y = area.y - frame.gtk_extents[2];
+    frame.height = std::max(1, area.height - (has_decoration ? title_height_pixels() + border_pixels() : 0) +
+                                   frame.gtk_extents[2] + frame.gtk_extents[3]);
   }
   resize_frame(frame);
 }
@@ -2182,8 +2229,14 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
         update_icon(it->second);
         draw_frame(it->second);
         update_tasks();
-      } else if (e->atom == atom("_NET_WM_WINDOW_OPACITY") || e->atom == atom("_NET_WM_BYPASS_COMPOSITOR")) {
+      } else if (e->atom == atom("_NET_WM_WINDOW_OPACITY") ||
+                 e->atom == atom("_NET_WM_BYPASS_COMPOSITOR") ||
+                 e->atom == atom("_NET_WM_OPAQUE_REGION")) {
         sync_compositor_hints(it->second);
+      } else if (e->atom == atom("_GTK_FRAME_EXTENTS")) {
+        update_gtk_frame_extents(it->second);
+        if (!it->second.fullscreen && (it->second.maximized_horz || it->second.maximized_vert))
+          update_maximized_geometry(it->second);
       } else if (e->atom == XCB_ATOM_WM_NORMAL_HINTS || e->atom == XCB_ATOM_WM_HINTS ||
                  e->atom == atom("WM_PROTOCOLS") || e->atom == XCB_ATOM_WM_TRANSIENT_FOR) {
         update_icccm_hints(it->second);
@@ -2355,6 +2408,11 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
     else if (e->type == atom("_NET_CURRENT_DESKTOP")) set_current_desktop(e->data.data32[0]);
     else if (e->type == atom("_NET_SHOWING_DESKTOP") && e->data.data32[0] <= 1)
       set_showing_desktop(e->data.data32[0] != 0);
+    else if (e->type == atom("_NET_DESKTOP_VIEWPORT")) {
+      const std::array<std::uint32_t, desktop_count_ * 2> viewports{};
+      xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, screen_->root, atom("_NET_DESKTOP_VIEWPORT"),
+                          XCB_ATOM_CARDINAL, 32, viewports.size(), viewports.data());
+    }
     else if (e->type == atom("_NET_WM_DESKTOP")) {
       if (auto it = frames_.find(e->window); it != frames_.end())
         set_window_desktop(it->second, e->data.data32[0]);

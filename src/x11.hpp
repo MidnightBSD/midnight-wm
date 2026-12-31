@@ -104,6 +104,7 @@ private:
     xcb_window_t transient_for{};
     xcb_atom_t monitor_name{};
     xcb_size_hints_t size_hints{};
+    std::array<int, 4> gtk_extents{};
     std::optional<pid_t> pid;
     std::string title;
     std::string icon_title;
@@ -146,6 +147,7 @@ private:
   void map(xcb_window_t client, bool activate = true);
   void focus(xcb_window_t client, xcb_timestamp_t time = XCB_CURRENT_TIME);
   void update_icccm_hints(Frame& frame);
+  void update_gtk_frame_extents(Frame& frame);
   void update_pid(Frame& frame);
   void set_unresponsive_properties(const Frame& frame);
   void sync_compositor_hints(const Frame& frame);

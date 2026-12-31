@@ -109,7 +109,10 @@ class X11Client:
         return int(win)
 
     def set_cardinal_prop(self, win: int, prop: str, value: int) -> None:
-        val = ctypes.c_ulong(value)
+        self.set_cardinal_list_prop(win, prop, [value])
+
+    def set_cardinal_list_prop(self, win: int, prop: str, values: list[int]) -> None:
+        arr = (ctypes.c_ulong * len(values))(*values)
         self.lib.XChangeProperty(
             self.dpy,
             win,
@@ -117,8 +120,8 @@ class X11Client:
             6,  # XA_CARDINAL
             32,
             0,  # PropModeReplace
-            ctypes.byref(val),
-            1,
+            arr,
+            len(values),
         )
         self.lib.XFlush(self.dpy)
 
@@ -288,13 +291,21 @@ def main() -> int:
             "_NET_WM_WINDOW_TYPE_DND",
             "_NET_WM_WINDOW_OPACITY",
             "_NET_WM_BYPASS_COMPOSITOR",
+            "_NET_WM_OPAQUE_REGION",
+            "_GTK_FRAME_EXTENTS",
+            "_NET_WM_WINDOW_TYPE_NORMAL",
+            "_NET_VIRTUAL_ROOTS",
+            "_NET_DESKTOP_VIEWPORT",
+            "_NET_WM_FULL_PLACEMENT",
             "_NET_WM_ICON_NAME",
             "_NET_WM_VISIBLE_ICON_NAME",
             "_NET_WM_PID",
         ]
         wait_until(
-            lambda: all(atom in xprop(env) for atom in expected_supported),
-            desc="_NET_SUPPORTED atoms",
+            lambda: all(atom in xprop(env) for atom in expected_supported)
+            and "_NET_VIRTUAL_ROOTS(WINDOW)" in xprop(env)
+            and "_NET_DESKTOP_VIEWPORT(CARDINAL)" in xprop(env),
+            desc="_NET_SUPPORTED atoms and root properties",
         )
 
         x11 = X11Client(display)
@@ -325,13 +336,32 @@ def main() -> int:
             desc="initial allowed action and forwarded compositor hints on frame",
         )
 
-        # 3. Live-update _NET_WM_WINDOW_OPACITY and _NET_WM_BYPASS_COMPOSITOR.
+        # 3. Live-update _NET_WM_WINDOW_OPACITY, _NET_WM_BYPASS_COMPOSITOR, and _NET_WM_OPAQUE_REGION.
         x11.set_cardinal_prop(win, "_NET_WM_WINDOW_OPACITY", 0x40000000)
         x11.set_cardinal_prop(win, "_NET_WM_BYPASS_COMPOSITOR", 2)
+        x11.set_cardinal_list_prop(win, "_NET_WM_OPAQUE_REGION", [0, 0, 100, 80])
         wait_until(
             lambda: "_NET_WM_WINDOW_OPACITY(CARDINAL) = 1073741824" in xprop(env, frame_id)
-            and "_NET_WM_BYPASS_COMPOSITOR(CARDINAL) = 2" in xprop(env, frame_id),
+            and "_NET_WM_BYPASS_COMPOSITOR(CARDINAL) = 2" in xprop(env, frame_id)
+            and "_NET_WM_OPAQUE_REGION(CARDINAL) = 5, 28, 100, 80" in xprop(env, frame_id),
             desc="live compositor hint update on frame",
+        )
+
+        # 3b. _GTK_FRAME_EXTENTS adjusts maximized geometry.
+        x11.set_cardinal_list_prop(win, "_GTK_FRAME_EXTENTS", [10, 10, 12, 14])
+        max_horz = x11.atom("_NET_WM_STATE_MAXIMIZED_HORZ")
+        max_vert = x11.atom("_NET_WM_STATE_MAXIMIZED_VERT")
+        x11.send_client_message(win, "_NET_WM_STATE", [1, max_horz, max_vert, 1, 0])
+        wait_until(
+            lambda: "_NET_WM_STATE_MAXIMIZED_HORZ" in xprop(env, win)
+            and "_NET_WM_STATE_MAXIMIZED_VERT" in xprop(env, win),
+            desc="maximized with _GTK_FRAME_EXTENTS",
+        )
+        # Unmaximize so subsequent checks start clean.
+        x11.send_client_message(win, "_NET_WM_STATE", [0, max_horz, max_vert, 1, 0])
+        wait_until(
+            lambda: "_NET_WM_STATE_MAXIMIZED_HORZ" not in xprop(env, win),
+            desc="unmaximized after _GTK_FRAME_EXTENTS check",
         )
 
         # 4. Toggle _NET_WM_STATE_STICKY via _NET_WM_STATE ClientMessage.
