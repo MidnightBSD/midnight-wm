@@ -310,6 +310,7 @@ void X11WindowManager::update_window_state(const Frame& frame) {
   if (frame.skip_pager) states.push_back(atom("_NET_WM_STATE_SKIP_PAGER"));
   if (frame.above) states.push_back(atom("_NET_WM_STATE_ABOVE"));
   if (frame.below) states.push_back(atom("_NET_WM_STATE_BELOW"));
+  if (frame.desktop == all_desktops_) states.push_back(atom("_NET_WM_STATE_STICKY"));
   if (frame.attention || frame.urgent) states.push_back(atom("_NET_WM_STATE_DEMANDS_ATTENTION"));
   if (frame.client == active_ && frame.visible) states.push_back(atom("_NET_WM_STATE_FOCUSED"));
   xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.client, atom("_NET_WM_STATE"),
@@ -320,7 +321,8 @@ void X11WindowManager::update_window_state(const Frame& frame) {
 void X11WindowManager::update_allowed_actions(const Frame& frame) {
   std::vector<xcb_atom_t> actions;
   for (const auto* name : {"_NET_WM_ACTION_CLOSE", "_NET_WM_ACTION_CHANGE_DESKTOP",
-                          "_NET_WM_ACTION_MINIMIZE", "_NET_WM_ACTION_ABOVE", "_NET_WM_ACTION_BELOW"})
+                          "_NET_WM_ACTION_MINIMIZE", "_NET_WM_ACTION_STICK",
+                          "_NET_WM_ACTION_ABOVE", "_NET_WM_ACTION_BELOW"})
     actions.push_back(atom(name));
   const auto& hints = frame.size_hints;
   const bool has_bounds = (hints.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) &&
@@ -526,6 +528,7 @@ void X11WindowManager::set_root_properties() {
                           "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN",
                           "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ",
                           "_NET_WM_STATE_SHADED", "_NET_WM_ACTION_SHADE",
+                          "_NET_WM_STATE_STICKY", "_NET_WM_ACTION_STICK",
                           "_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_MODAL",
                           "_NET_WM_STATE_SKIP_PAGER", "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_BELOW",
                           "_NET_WM_STATE_DEMANDS_ATTENTION", "_NET_WM_STATE_FOCUSED",
@@ -540,10 +543,14 @@ void X11WindowManager::set_root_properties() {
                           "_NET_NUMBER_OF_DESKTOPS", "_NET_CURRENT_DESKTOP", "_NET_WORKAREA",
                           "_NET_WM_DESKTOP", "_NET_SHOWING_DESKTOP", "_NET_DESKTOP_NAMES",
                           "_NET_DESKTOP_VIEWPORT", "_NET_DESKTOP_LAYOUT", "_NET_WM_PING",
-                          "_NET_DESKTOP_GEOMETRY", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DOCK",
-                          "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_WINDOW_TYPE_UTILITY",
-                          "_NET_WM_WINDOW_TYPE_TOOLBAR", "_NET_WM_WINDOW_TYPE_MENU",
-                          "_NET_WM_WINDOW_TYPE_SPLASH",
+                          "_NET_DESKTOP_GEOMETRY", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP",
+                          "_NET_WM_WINDOW_TYPE_DOCK", "_NET_WM_WINDOW_TYPE_DIALOG",
+                          "_NET_WM_WINDOW_TYPE_UTILITY", "_NET_WM_WINDOW_TYPE_TOOLBAR",
+                          "_NET_WM_WINDOW_TYPE_MENU", "_NET_WM_WINDOW_TYPE_SPLASH",
+                          "_NET_WM_WINDOW_TYPE_NOTIFICATION", "_NET_WM_WINDOW_TYPE_TOOLTIP",
+                          "_NET_WM_WINDOW_TYPE_POPUP_MENU", "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+                          "_NET_WM_WINDOW_TYPE_COMBO", "_NET_WM_WINDOW_TYPE_DND",
+                          "_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR",
                           "_NET_WM_STRUT", "_NET_WM_STRUT_PARTIAL"})
     supported.push_back(atom(key));
   if (sync_available_) {
@@ -996,13 +1003,19 @@ void X11WindowManager::manage(xcb_window_t window) {
         refresh_dock(window);
         return;
       }
-      if (values[i] == atom("_NET_WM_WINDOW_TYPE_DESKTOP")) return;
+      if (values[i] == atom("_NET_WM_WINDOW_TYPE_DESKTOP") ||
+          values[i] == atom("_NET_WM_WINDOW_TYPE_TOOLTIP") ||
+          values[i] == atom("_NET_WM_WINDOW_TYPE_POPUP_MENU") ||
+          values[i] == atom("_NET_WM_WINDOW_TYPE_DROPDOWN_MENU") ||
+          values[i] == atom("_NET_WM_WINDOW_TYPE_COMBO") ||
+          values[i] == atom("_NET_WM_WINDOW_TYPE_DND")) return;
       if (role_type == XCB_ATOM_NONE &&
           (values[i] == atom("_NET_WM_WINDOW_TYPE_DIALOG") ||
            values[i] == atom("_NET_WM_WINDOW_TYPE_UTILITY") ||
            values[i] == atom("_NET_WM_WINDOW_TYPE_TOOLBAR") ||
            values[i] == atom("_NET_WM_WINDOW_TYPE_MENU") ||
-           values[i] == atom("_NET_WM_WINDOW_TYPE_SPLASH"))) role_type = values[i];
+           values[i] == atom("_NET_WM_WINDOW_TYPE_SPLASH") ||
+           values[i] == atom("_NET_WM_WINDOW_TYPE_NOTIFICATION"))) role_type = values[i];
     }
   }
   Reply<xcb_get_geometry_reply_t> geometry(
@@ -1028,6 +1041,13 @@ void X11WindowManager::manage(xcb_window_t window) {
   update_icccm_hints(frame);
   initialize_sync(frame);
   if (role_type == atom("_NET_WM_WINDOW_TYPE_SPLASH")) frame.role = WindowRole::splash;
+  else if (role_type == atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")) {
+    frame.role = WindowRole::splash;
+    frame.skip_taskbar = true;
+    frame.skip_pager = true;
+    frame.above = true;
+    frame.accepts_input = false;
+  }
   else if (role_type == atom("_NET_WM_WINDOW_TYPE_DIALOG") ||
            (role_type == XCB_ATOM_NONE && frame.transient_for)) frame.role = WindowRole::dialog;
   else if (role_type == atom("_NET_WM_WINDOW_TYPE_UTILITY") ||
@@ -1053,6 +1073,7 @@ void X11WindowManager::manage(xcb_window_t window) {
       if (states[i] == atom("_NET_WM_STATE_BELOW")) frame.below = true;
       if (states[i] == atom("_NET_WM_STATE_DEMANDS_ATTENTION")) frame.attention = true;
       if (states[i] == atom("_NET_WM_STATE_MODAL")) frame.modal = true;
+      if (states[i] == atom("_NET_WM_STATE_STICKY")) frame.desktop = all_desktops_;
       if (states[i] == atom("_NET_WM_STATE_FULLSCREEN")) initial_fullscreen = true;
       if (states[i] == atom("_NET_WM_STATE_SHADED")) initial_shaded = true;
       if (states[i] == atom("_NET_WM_STATE_MAXIMIZED_VERT")) initial_vert = true;
@@ -1091,6 +1112,7 @@ void X11WindowManager::manage(xcb_window_t window) {
                   XCB_CURSOR_NONE, XCB_BUTTON_INDEX_ANY, XCB_MOD_MASK_ANY);
   update_title(frame);
   update_icon(frame);
+  sync_compositor_hints(frame);
   frame_to_client_[frame.frame] = window;
   frames_[window] = frame;
   xcb_delete_property(connection_, window, atom("_NET_WM_FULLSCREEN_MONITORS"));
@@ -1391,6 +1413,19 @@ void X11WindowManager::update_tasks() {
     if (!frame.skip_taskbar && (frame.desktop == current_desktop_ || frame.desktop == all_desktops_))
       tasks.push_back({client, frame.title + (frame.unresponsive ? " (Not responding)" : ""), client == active_, frame.attention || frame.urgent, frame.icon});
   shell_.set_tasks(std::move(tasks));
+}
+
+void X11WindowManager::sync_compositor_hints(const Frame& frame) {
+  for (const auto* prop_name : {"_NET_WM_WINDOW_OPACITY", "_NET_WM_BYPASS_COMPOSITOR"}) {
+    const auto prop = atom(prop_name);
+    const auto value = cardinal(frame.client, prop, XCB_ATOM_CARDINAL);
+    if (value) {
+      xcb_change_property(connection_, XCB_PROP_MODE_REPLACE, frame.frame, prop,
+                          XCB_ATOM_CARDINAL, 32, 1, &*value);
+    } else {
+      xcb_delete_property(connection_, frame.frame, prop);
+    }
+  }
 }
 
 void X11WindowManager::update_icon(Frame& frame) {
@@ -2090,6 +2125,8 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
         update_icon(it->second);
         draw_frame(it->second);
         update_tasks();
+      } else if (e->atom == atom("_NET_WM_WINDOW_OPACITY") || e->atom == atom("_NET_WM_BYPASS_COMPOSITOR")) {
+        sync_compositor_hints(it->second);
       } else if (e->atom == XCB_ATOM_WM_NORMAL_HINTS || e->atom == XCB_ATOM_WM_HINTS ||
                  e->atom == atom("WM_PROTOCOLS") || e->atom == XCB_ATOM_WM_TRANSIENT_FOR) {
         update_icccm_hints(it->second);
@@ -2362,6 +2399,8 @@ void X11WindowManager::handle(xcb_generic_event_t* event) {
                       change_vert ? next(it->second.maximized_vert) : it->second.maximized_vert);
       if (first == atom("_NET_WM_STATE_SHADED") || second == atom("_NET_WM_STATE_SHADED"))
         set_shaded(e->window, next(it->second.shaded));
+      if (first == atom("_NET_WM_STATE_STICKY") || second == atom("_NET_WM_STATE_STICKY"))
+        set_window_desktop(it->second, next(it->second.desktop == all_desktops_) ? all_desktops_ : current_desktop_);
       for (const auto state : {first, second == first ? xcb_atom_t(XCB_ATOM_NONE) : second}) {
         if (state == atom("_NET_WM_STATE_ABOVE")) {
           it->second.above = next(it->second.above);

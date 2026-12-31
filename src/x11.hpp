@@ -143,6 +143,7 @@ private:
   void map(xcb_window_t client, bool activate = true);
   void focus(xcb_window_t client, xcb_timestamp_t time = XCB_CURRENT_TIME);
   void update_icccm_hints(Frame& frame);
+  void sync_compositor_hints(const Frame& frame);
   void constrain_size(const Frame& frame, std::uint16_t& width, std::uint16_t& height) const;
   void fit_dialog(Frame& frame);
   void update_window_state(const Frame& frame);

@@ -271,6 +271,9 @@ if(XVFB AND Python3_Interpreter_FOUND)
   add_test(NAME security_x11_test COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/security_x11_test.py $<TARGET_FILE:security_x11_test>)
   set_tests_properties(security_x11_test PROPERTIES TIMEOUT 25)
+  add_test(NAME ewmh_hints_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/ewmh_hints_test.py $<TARGET_FILE:midnight-wm>)
+  set_tests_properties(ewmh_hints_test PROPERTIES TIMEOUT 25)
 endif()
 
 add_executable(wallpaper_test tests/wallpaper_test.cpp)
