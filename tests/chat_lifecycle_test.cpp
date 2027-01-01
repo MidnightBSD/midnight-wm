@@ -46,7 +46,10 @@ void check_markdown(Chat& chat) {
       styled("Item", "table") && styled("**literal tool**", "tool"), "Missing GTK text tags");
   require(chat.display.link(offset("Docs")) == "https://example.org/help" &&
       chat.display.link(offset("Unsafe")).empty(), "Invalid link action");
-  for (auto url : {"javascript:alert(1)", "data:text/html,test", "https://u@example.org/", "http:///bad"}) {
+  const auto strike = format_reply(R"(海 \~\~literal\~\~ &amp; ~~active~~ \\~~even~~ \~~single\~~)");
+  require(strike.text == R"(海 ~~literal~~ & active \even ~~single~~)" && strike.spans.size() == 2,
+      "Escaped tildes confused with active delimiters");
+  for (auto url : {"javascript:alert(1)", "data:text/html,test", "https://u@example.org/", "http:///bad", "HtTpS://u@example.org/", "FiLe:///tmp/test"}) {
     auto reply = format_reply(std::string("[Label](") + url + ")");
     for (const auto& span : reply.spans) require(span.destination.empty(), "Unsafe link enabled");
   }
@@ -114,6 +117,46 @@ void check_markdown(Chat& chat) {
   chat.display.update_preview("**Hello** world", "world");
   require(contents(chat.transcript).ends_with("Hello world"), "Lost space between streamed fragments");
   chat.display.clear_preview();
+
+  // Split immediately before the close parenthesis. The second fragment
+  // contains no punctuation from the original formatting trigger list.
+  messages.push_back({"assistant", "[Keep](HTTP://example.org/keep)"});
+  chat.render();
+  const int history_link = contents(chat.transcript).find("Keep");
+  const int preview_link = gtk_text_buffer_get_char_count(buffer) + 10; // Assistant plus newline
+  const std::string open = "[Read](HtTpS://example.org/help";
+  chat.display.update_preview(open, open);
+  chat.display.update_preview(open + ")", ")");
+  g_usleep(210000);
+  chat.display.update_preview(open + ")", {});
+  require(contents(chat.transcript).ends_with("Read (HtTpS://example.org/help)") &&
+      chat.display.link(preview_link) == "HtTpS://example.org/help", "Split preview link inactive");
+  // A subsequent reference definition can change an earlier range.
+  chat.display.clear_preview();
+  chat.display.update_preview("[a][ref] [b](https://example.org/b)", "[a][ref] [b](https://example.org/b)");
+  const int old_link = preview_link + 9;
+  require(chat.display.link(old_link) == "https://example.org/b", "Missing provisional action");
+  const std::string definition = "\n\n[ref]: https://example.org/a";
+  g_usleep(210000);
+  chat.display.update_preview("[a][ref] [b](https://example.org/b)" + definition, definition);
+  require(chat.display.link(old_link) == "https://example.org/a", "Stale preview link after reformat");
+  chat.display.clear_preview();
+  require(chat.display.link(old_link).empty() && chat.display.link(history_link) == "HTTP://example.org/keep",
+      "Cancelling preview retained stale actions or lost history actions");
+
+  messages.clear();
+  std::string dense;
+  for (int i = 0; i < 1700; ++i) dense += "**x** ";
+  for (int i = 0; i < 5; ++i) messages.push_back({"assistant", dense});
+  int applied = 0;
+  const auto handler = g_signal_connect(buffer, "apply-tag", G_CALLBACK(+[](
+      GtkTextBuffer*, GtkTextTag*, GtkTextIter*, GtkTextIter*, gpointer data) {
+    ++*static_cast<int*>(data);
+  }), &applied);
+  chat.render();
+  g_signal_handler_disconnect(buffer, handler);
+  require(applied == 8192, "History formatting exceeded or missed the aggregate span limit");
+  messages.clear();
   chat.render();
 }
 void edit(Chat& chat, const std::string& text) {

@@ -12,9 +12,10 @@ class Transcript {
   std::vector<TextSpan> actions;
   GtkTextBuffer* buffer{};
   int preview_start{};
+  std::size_t history_actions{};
   gint64 next_update{};
   bool markdown{true}, pending_format{};
-  void apply(TextSpan span, int base, bool interactive);
+  void apply(TextSpan span, int base);
 public:
   void init(GtkTextView* view);
   void render(const Thread* thread, bool formatted);

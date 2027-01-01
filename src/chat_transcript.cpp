@@ -5,6 +5,7 @@
 
 namespace midnight::chat {
 namespace {
+constexpr std::size_t max_history_spans = 8192;
 // A popup can outlive the current transcript. Own its clipboard text.
 void copy_item(GtkMenuShell* menu, const char* label, const std::string& text) {
   auto* item = gtk_menu_item_new_with_label(label);
@@ -37,15 +38,15 @@ void Transcript::init(GtkTextView* view) {
       "paragraph-background-rgba", &shade, nullptr);
 }
 
-void Transcript::apply(TextSpan span, int base, bool interactive) {
+void Transcript::apply(TextSpan span, int base) {
   span.begin += base;
   span.end += base;
   GtkTextIter first, last;
   gtk_text_buffer_get_iter_at_offset(buffer, &first, span.begin);
   gtk_text_buffer_get_iter_at_offset(buffer, &last, span.end);
   gtk_text_buffer_apply_tag_by_name(buffer, span.style, &first, &last);
-  if (interactive && (!span.destination.empty() || std::string_view(span.style) == "code" ||
-                      std::string_view(span.style) == "inline-code"))
+  if (!span.destination.empty() || std::string_view(span.style) == "code" ||
+      std::string_view(span.style) == "inline-code")
     actions.push_back(std::move(span));
 }
 
@@ -79,16 +80,17 @@ void Transcript::render(const Thread* thread, bool formatted) {
         const int begin = pos;
         append("Tool: "); append(tool.name); append("\nArguments: "); append(tool.arguments);
         append("\n"); append(tool.result);
-        if (i >= first && styles.size() < 8192) styles.push_back({begin, pos, "tool"});
+        if (i >= first && styles.size() < max_history_spans) styles.push_back({begin, pos, "tool"});
         append("\n\n");
       }
       const bool assistant = m.role == "assistant";
       const int begin = pos;
       append(assistant ? "Assistant\n" : "You\n");
-      if (i >= first && styles.size() < 8192) styles.push_back({begin, pos - 1, "strong"});
-      if (assistant && markdown && i >= first && styles.size() < 8192) {
+      if (i >= first && styles.size() < max_history_spans) styles.push_back({begin, pos - 1, "strong"});
+      if (assistant && markdown && i >= first && styles.size() < max_history_spans) {
         auto reply = format_reply(m.text);
         for (auto& span : reply.spans) {
+          if (styles.size() >= max_history_spans) break;
           span.begin += pos;
           span.end += pos;
           styles.push_back(std::move(span));
@@ -100,13 +102,16 @@ void Transcript::render(const Thread* thread, bool formatted) {
     }
   }
   gtk_text_buffer_set_text(buffer, text.c_str(), text.size());
-  for (auto& span : styles) apply(std::move(span), 0, true);
+  for (auto& span : styles) apply(std::move(span), 0);
+  history_actions = actions.size();
   preview_start = pos;
   next_update = 0;
   pending_format = false;
 }
 
 void Transcript::clear_preview() {
+  // Discard every action from the previous preview before reusing its offsets.
+  actions.resize(history_actions);
   GtkTextIter first, end;
   gtk_text_buffer_get_iter_at_offset(buffer, &first, preview_start);
   gtk_text_buffer_get_end_iter(buffer, &end);
@@ -121,8 +126,7 @@ void Transcript::update_preview(const std::string& source, std::string_view delt
   const auto now = g_get_monotonic_time();
   // Reparse only the provisional tail. Between passes, append new text
   // immediately. Final rendering always uses the original response.
-  if (initial || delta.find_first_of("\n*_`~]|") != std::string_view::npos)
-    pending_format = true;
+  if (!delta.empty()) pending_format = true;
   const bool format = markdown && source.size() <= 32768 && pending_format &&
       now >= next_update && !gtk_text_buffer_get_has_selection(buffer);
   if (!format && delta.empty()) return;
@@ -146,7 +150,7 @@ void Transcript::update_preview(const std::string& source, std::string_view delt
     if (!reply.text.ends_with(suffix)) reply.text += suffix;
   }
   gtk_text_buffer_insert(buffer, &end, reply.text.data(), reply.text.size());
-  for (auto& span : reply.spans) apply(std::move(span), preview_start + label.size(), false);
+  for (auto& span : reply.spans) apply(std::move(span), preview_start + label.size());
 }
 
 std::string Transcript::link(int offset) const {
@@ -156,6 +160,10 @@ std::string Transcript::link(int offset) const {
 }
 
 void Transcript::populate(GtkMenuShell* menu, const Thread& thread, int offset) const {
+  if (offset >= preview_start) {
+    if (const auto url = link(offset); !url.empty()) copy_item(menu, "Copy link address", url);
+    return;
+  }
   for (const auto& reply : replies) {
     if (offset < reply.begin || offset >= reply.end || reply.index >= thread.messages.size()) continue;
     copy_item(menu, "Copy Markdown", thread.messages[reply.index].text);

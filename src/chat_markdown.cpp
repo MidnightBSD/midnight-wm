@@ -11,7 +11,8 @@ namespace midnight::chat {
 namespace {
 using View = std::string_view;
 bool web_link(const std::string& url) {
-  if (url.size() > 2048 || (!url.starts_with("https://") && !url.starts_with("http://")) ||
+  if (url.size() > 2048 || (g_ascii_strncasecmp(url.c_str(), "https://", 8) &&
+      g_ascii_strncasecmp(url.c_str(), "http://", 7)) ||
       url.find_first_of(" \\") != std::string::npos || sanitize_display_text(url) != url) return false;
   auto* uri = g_uri_parse(url.c_str(), G_URI_FLAGS_NONE, nullptr);
   if (!uri) return false;
@@ -65,24 +66,45 @@ struct Renderer {
     if (offset > begin) out.spans.push_back({begin, offset, style, std::move(target)});
     if (out.spans.size() > 2048) overflow = true;
   }
-  void text(View value) {
-    // CommonMark leaves double tildes as literal text. Only pair markers
-    // inside the same text run, never inside code or across line breaks.
-    while (!value.empty() && !overflow) {
-      const auto start = value.find("~~");
-      if (start == View::npos) break;
-      const auto end = value.find("~~", start + 2);
-      if (end == View::npos) break;
-      if (end == start + 2) { add(value.substr(0, end + 2)); }
+  void text(cmark_node* node) {
+    const View value = cmark_node_get_literal(node);
+    if (!value.contains("~~")) { add(value); return; }
+    // cmark has already decoded escapes and entities. Match each tilde to
+    // its source before pairing delimiters. Keep ambiguous runs literal.
+    const int line = cmark_node_get_start_line(node) - 1;
+    const int column = cmark_node_get_start_column(node) - 1;
+    const int end = cmark_node_get_end_column(node);
+    if (line < 0 || line >= static_cast<int>(lines.size()) || column < 0 ||
+        end <= column || end > static_cast<int>(lines[line].size())) { add(value); return; }
+    const View raw = lines[line].substr(column, end - column);
+    std::string markers(value);
+    std::size_t next = 0;
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] != '~') continue;
+      const auto at = value.find('~', next);
+      if (at == View::npos) { add(value); return; }
+      std::size_t before = i;
+      while (before && raw[before - 1] == '\\') --before;
+      if ((i - before) % 2) markers[at] = ' ';
+      next = at + 1;
+    }
+    if (value.find('~', next) != View::npos) { add(value); return; }
+    std::size_t pos = 0;
+    while (!overflow) {
+      const auto opening = markers.find("~~", pos);
+      if (opening == View::npos) break;
+      const auto closing = markers.find("~~", opening + 2);
+      if (closing == View::npos) break;
+      if (closing == opening + 2) add(value.substr(pos, closing + 2 - pos));
       else {
-        add(value.substr(0, start));
+        add(value.substr(pos, opening - pos));
         const int begin = offset;
-        add(value.substr(start + 2, end - start - 2));
+        add(value.substr(opening + 2, closing - opening - 2));
         span(begin, "strike");
       }
-      value.remove_prefix(end + 2);
+      pos = closing + 2;
     }
-    add(value);
+    add(value.substr(pos));
   }
   // Recognize rectangular pipe tables only in ordinary paragraphs. Keep
   // cell contents literal, including any HTML, and bound padding growth.
@@ -144,7 +166,7 @@ struct Renderer {
         break;
       case CMARK_NODE_EMPH: children(); span(begin, "emphasis"); break;
       case CMARK_NODE_STRONG: children(); span(begin, "strong"); break;
-      case CMARK_NODE_TEXT: text(cmark_node_get_literal(node)); break;
+      case CMARK_NODE_TEXT: text(node); break;
       case CMARK_NODE_SOFTBREAK: case CMARK_NODE_LINEBREAK: add("\n"); break;
       case CMARK_NODE_THEMATIC_BREAK: add("────────────────────────"); break;
       case CMARK_NODE_BLOCK_QUOTE: add("▎ "); children("\n"); span(begin, "quote"); break;
