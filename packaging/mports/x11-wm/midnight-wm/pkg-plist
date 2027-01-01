@@ -15,6 +15,7 @@ bin/midnightbsd-settings
 bin/midnightbsd-system-monitor
 libexec/midnightbsd-device-helper
 libexec/midnightbsd-net-helper
+%%PORTAL_MEDIA%%libexec/midnightbsd-portal-consent
 share/applications/midnightbsd-calculator.desktop
 share/applications/midnightbsd-calendar.desktop
 share/applications/midnightbsd-player.desktop

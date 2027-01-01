@@ -68,12 +68,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.audit(data)
         if data['messages'][-1]['content'] == 'slow request':
             time.sleep(3)
-        if args.tools and data.get('tools') and data['messages'][-1]['role'] == 'user':
+        last = data['messages'][-1]
+        if args.tools and data.get('tools') and last['role'] == 'user' and not last['content'].startswith('What is my name?'):
             self.respond({'choices': [{'message': {'content': None, 'tool_calls': [
                 {'id': 'system_test', 'type': 'function', 'function': {'name': 'system_information', 'arguments': '{}'}}]}}]})
-        elif args.tools and data.get('tools') and data['messages'][-1]['tool_call_id'] == 'system_test' and \
+        elif args.tools and data.get('tools') and (last.get('tool_call_id') == 'system_test' or last['role'] == 'user') and \
                 'name' in next(m['content'] for m in reversed(data['messages']) if m['role'] == 'user').lower():
-            # A web search after local results must ask the user before running.
+            # The second reply uses only the local results from the first reply.
             self.respond({'choices': [{'message': {'content': None, 'tool_calls': [
                 {'id': 'web_test', 'type': 'function', 'function': {'name': 'web_search', 'arguments': '{"query":"Robin desktop"}'}}]}}]})
         else:
@@ -174,7 +175,7 @@ try:
     until(lambda: len(threads()[0]['messages']) == 4, 'context reply missing')
     assert 'Robin' in threads()[0]['messages'][-1]['content']
     if args.tools:
-        allowed = threads()[0]['messages'][3]['tools'][1]
+        allowed, = threads()[0]['messages'][3]['tools']
         assert allowed['name'] == 'web_search' and 'declined' not in allowed['result']
         assert len(search_requests) == 1 and 'q=Robin%20desktop' in search_requests[0], search_requests
     key('alt+c')

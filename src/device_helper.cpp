@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include "atomic_config.hpp"
 #include "bluetooth_config.hpp"
 #include "network_config.hpp"
 
@@ -134,46 +135,6 @@ std::expected<void, std::string> enter_capsicum_read(int fd) {
   return {};
 }
 
-std::expected<void, std::string> write_atomic_file(const char* path, std::string_view content, mode_t mode) {
-  std::string tmpl = std::string(path) + ".XXXXXX";
-  std::vector<char> buf(tmpl.begin(), tmpl.end());
-  buf.push_back('\0');
-  const int fd = mkstemp(buf.data());
-  if (fd < 0) return std::unexpected(std::string("mkstemp failed: ") + std::strerror(errno));
-
-  auto cleanup = [&]() {
-    close(fd);
-    unlink(buf.data());
-  };
-
-  if (fchmod(fd, mode) != 0) {
-    const int err = errno;
-    cleanup();
-    return std::unexpected(std::string("fchmod failed: ") + std::strerror(err));
-  }
-
-  std::size_t written = 0;
-  while (written < content.size()) {
-    const ssize_t n = write(fd, content.data() + written, content.size() - written);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      const int err = errno;
-      cleanup();
-      return std::unexpected(std::string("write failed: ") + std::strerror(err));
-    }
-    written += static_cast<std::size_t>(n);
-  }
-  fsync(fd);
-  close(fd);
-
-  if (rename(buf.data(), path) != 0) {
-    const int err = errno;
-    unlink(buf.data());
-    return std::unexpected(std::string("rename failed: ") + std::strerror(err));
-  }
-  return {};
-}
-
 std::map<std::string, std::string> read_request() {
   std::map<std::string, std::string> kv;
   std::string line;
@@ -218,7 +179,7 @@ std::expected<void, std::string> handle_set_sound_unit(const std::map<std::strin
     }
   }
   if (!replaced) updated += "hw.snd.default_unit=" + std::to_string(unit) + "\n";
-  return write_atomic_file(kSysctlConfPath, updated, 0644);
+  return midnight::write_atomic_file(kSysctlConfPath, updated, 0644);
 }
 
 std::expected<void, std::string> handle_bt_scan(const std::map<std::string, std::string>& req) {
@@ -294,7 +255,7 @@ std::expected<void, std::string> handle_bt_pair(const std::map<std::string, std:
   if (!cfg) return std::unexpected(cfg.error());
 
   if (auto up = cfg->upsert_device({addr_it->second, name, pin}); !up) return std::unexpected(up.error());
-  if (auto wr = write_atomic_file(kHcsecdConfPath, cfg->serialize(), 0600); !wr) return std::unexpected(wr.error());
+  if (auto wr = midnight::write_atomic_file(kHcsecdConfPath, cfg->serialize(), 0600); !wr) return std::unexpected(wr.error());
 
   (void)run_program("/usr/sbin/sysrc", {"hcsecd_enable=YES"});
   (void)run_program("/usr/sbin/service", {"hcsecd", "restart"});
@@ -338,7 +299,7 @@ std::expected<void, std::string> handle_bt_unpair(const std::map<std::string, st
   auto cfg = midnight::HcsecdConfig::parse(*content);
   if (!cfg) return std::unexpected(cfg.error());
   if (!cfg->remove_device(addr_it->second)) return {};
-  if (auto wr = write_atomic_file(kHcsecdConfPath, cfg->serialize(), 0600); !wr) return std::unexpected(wr.error());
+  if (auto wr = midnight::write_atomic_file(kHcsecdConfPath, cfg->serialize(), 0600); !wr) return std::unexpected(wr.error());
   (void)run_program("/usr/sbin/service", {"hcsecd", "restart"});
   return {};
 }

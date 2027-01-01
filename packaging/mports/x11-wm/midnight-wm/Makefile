@@ -43,6 +43,14 @@ USE_GNOME=	cairo glib20 pango gdkpixbuf gtk30 librsvg2:run
 USE_XORG=	ice sm xcb
 INSTALLS_ICONS=	yes
 
+# The 0.1.8 release predates the screen sharing portal.
+.if ${PORTVERSION} == 0.1.8
+PLIST_SUB+=	PORTAL_MEDIA="@comment "
+.else
+CMAKE_ON+=	REQUIRE_PORTAL_MEDIA
+PLIST_SUB+=	PORTAL_MEDIA=""
+.endif
+
 OPTIONS_DEFINE=	XSCREENSAVER
 OPTIONS_DEFAULT=	XSCREENSAVER
 XSCREENSAVER_DESC=	Keep the screen saver idle while applications inhibit idle

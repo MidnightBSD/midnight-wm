@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
     require(loaded.tool_rounds == 17 && loaded.tool_calls == 40 && loaded.request_timeout == 1200, "Configured limits not saved");
     s.tool_rounds = 12; s.tool_calls = 24; s.request_timeout = 900;
     t.messages.push_back({"user", "Use tools"});
-    t = complete(s, t, cancel);
+    t = complete(s, t, cancel, nullptr, [](const std::string&) { return true; });
     require(t.messages.size() == 2 && t.messages.back().tools.size() == 2, "tool loop did not finish");
     save_threads(root / "history/threads.json", {t});
     const auto loaded_threads = load_threads(root / "history/threads.json");
@@ -221,10 +221,38 @@ int main(int argc, char** argv) {
     require(asked.size() == 2 && denied.messages.back().tools.size() == 2 &&
         denied.messages.back().tools[1].result.find("declined by the user") != std::string::npos &&
         denied.messages.back().text == "Confirmed flow", "Declined search was not recorded");
-    // Without preceding local results, no confirmation is requested.
+    // The model goes straight to web search in the next reply. Restore a
+    // transcript with just the preceding local call, then compact or reset it.
+    auto prior = loaded_threads.at(0);
+    prior.messages.back().tools.resize(1);
+    prior.messages.push_back({"user", "Search for those details"});
+    asked.clear();
+    auto later = complete(s, prior, cancel, nullptr, deny);
+    require(asked == std::vector<std::string>{"fixture query"} &&
+        later.messages.back().tools.at(0).result.starts_with("Web search declined"), "Earlier local results lost consent");
+    auto unavailable = complete(s, prior, cancel);
+    require(unavailable.messages.back().tools.at(0).result.find("confirmation is unavailable") != std::string::npos,
+        "Missing confirmation handler allowed a search");
     s.model = "fixture-repeat";
-    asked.clear(); complete(s, pending, cancel, nullptr, deny);
-    require(asked.empty(), "Confirmation asked without local tool results");
+    prior.compacted = 2;
+    prior.summary = "Earlier system information.";
+    asked.clear();
+    complete(s, prior, cancel, nullptr, deny);
+    require(asked == std::vector<std::string>{"fixture query"}, "Summary lost local tool consent");
+    prior.summary.clear();
+    asked.clear();
+    complete(s, prior, cancel, nullptr, deny);
+    require(asked.empty(), "Reset context still prompted for old local results");
+    prior.messages.push_back({"assistant", "No local calls after reset."});
+    prior.messages.push_back({"user", "A second question"});
+    prior.messages.push_back({"assistant", "Second answer"});
+    auto fresh = compact(s, prior, cancel);
+    require(fresh.compacted == 4 && fresh.summary_start == 2, "New summary included pre-reset history");
+    save_threads(root / "history/reset.json", {fresh});
+    fresh = load_threads(root / "history/reset.json").at(0);
+    fresh.messages.push_back({"user", "Search again"});
+    complete(s, fresh, cancel, nullptr, deny);
+    require(asked.empty(), "Compaction revived pre-reset tool results");
     g_cancellable_cancel(cancel); rejects([&] { execute_tool(s, "system_information", "{}", cancel); });
     g_object_unref(cancel);
     std::cout << "PASS: tool schemas, argument validation, native system data, read-only package queries, literal filename search, search HTTP, tool loop/history, disabled/unknown tools and limits\n";
