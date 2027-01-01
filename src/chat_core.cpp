@@ -156,7 +156,8 @@ std::vector<Message> context(const Thread& t) {
   }
   return out;
 }
-std::string transport(const Settings& s, const char* method, const std::string& url, const std::string& body, GCancellable* cancel) {
+std::string transport(const Settings& s, const char* method, const std::string& url, const std::string& body,
+    GCancellable* cancel, const std::function<bool(std::string_view)>& on_events = {}) {
   check_rate_limit(endpoint(s));
   Object<SoupSession> session{soup_session_new()};
   // Use the chosen host directly, including LAN hosts; do not send credentials through environment proxies.
@@ -183,20 +184,33 @@ std::string transport(const Settings& s, const char* method, const std::string& 
     g_bytes_unref(bytes);
   }
   GError* error = nullptr;
+  if (on_events) soup_message_headers_replace(soup_message_get_request_headers(msg.get()), "Accept", "text/event-stream, application/json");
   Object<GInputStream> stream{soup_session_send(session.get(), msg.get(), cancel, &error)};
   if (!stream) check_error(error, "Connection failed");
   check_response_limit(endpoint(s), msg.get());
   const auto status = soup_message_get_status(msg.get());
   if (status < 200 || status >= 300) fail("Server returned HTTP " + std::to_string(status) + ". Check endpoint, model, authentication and server context size; enabled tools require a tool-capable model.");
+  const auto* type = soup_message_headers_get_content_type(soup_message_get_response_headers(msg.get()), nullptr);
+  const bool streaming = on_events && type && !g_ascii_strcasecmp(type, "text/event-stream");
+  std::size_t received = 0;
   std::string response;
   char buffer[8192];
   for (;;) {
     auto n = g_input_stream_read(stream.get(), buffer, sizeof(buffer), cancel, &error);
     if (n < 0) check_error(error, "Response read failed");
     if (!n) break;
-    response.append(buffer, static_cast<std::size_t>(n));
-    if (response.size() > 1024 * 1024) fail("Server response exceeded 1 MiB.");
+    received += static_cast<std::size_t>(n);
+    if (streaming) {
+      // Each token may carry a full envelope. Bound the wire data separately
+      // from the decoded message and tool limits.
+      if (received > 16 * 1024 * 1024) fail("Chat stream exceeded 16 MiB.");
+      if (on_events({buffer, static_cast<std::size_t>(n)})) return {};
+    } else {
+      if (received > 1024 * 1024) fail("Server response exceeded 1 MiB.");
+      response.append(buffer, static_cast<std::size_t>(n));
+    }
   }
+  if (streaming) fail("Chat stream ended before [DONE].");
   return response;
 }
 struct ReplyMetrics {
@@ -224,6 +238,114 @@ std::optional<double> optional_rate(JsonObject* obj, const char* key) {
   if (!std::isfinite(v) || v <= 0.0 || v > 1e7) return std::nullopt;
   return v;
 }
+void read_metrics(JsonObject* root, ReplyMetrics& metrics) {
+  if (json_object_has_member(root, "usage")) {
+    if (auto* u = json_object_get_member(root, "usage"); u && JSON_NODE_HOLDS_OBJECT(u)) {
+      auto* usage = json_node_get_object(u);
+      if (auto p = optional_count(usage, "prompt_tokens")) metrics.input_tokens = *p;
+      if (auto c = optional_count(usage, "completion_tokens")) metrics.output_tokens = *c;
+    }
+  }
+  if (json_object_has_member(root, "timings")) {
+    if (auto* tm = json_object_get_member(root, "timings"); tm && JSON_NODE_HOLDS_OBJECT(tm)) {
+      if (auto r = optional_rate(json_node_get_object(tm), "predicted_per_second"))
+        metrics.tokens_per_second = *r;
+    }
+  }
+}
+
+// HTTP reads can split the UTF-8, line endings and JSON at arbitrary bytes.
+// Only a complete SSE event can publish text. Tool data stays on the worker.
+struct ReplyStream {
+  ReplyMetrics& metrics;
+  const ReplyDelta& preview;
+  Message& answer;
+  std::string line, data, finish;
+  bool cr{}, started{};
+  std::chrono::steady_clock::time_point first_token{};
+  struct Call { ToolUse tool; std::string type; };
+  std::map<int, Call> calls;
+
+  ReplyStream(ReplyMetrics& metrics, const ReplyDelta& preview, Message& answer)
+      : metrics(metrics), preview(preview), answer(answer) {}
+  static bool present(JsonObject* o, const char* key) {
+    return json_object_has_member(o, key) && !JSON_NODE_HOLDS_NULL(member(o, key));
+  }
+  static void append(JsonObject* o, const char* key, std::string& value, std::size_t limit) {
+    if (!present(o, key)) return;
+    value += string(o, key);
+    if (value.size() > limit) fail("Oversized streamed tool field.");
+  }
+  void event() {
+    Document doc(data);
+    auto* root = object(doc.root());
+    if (present(root, "error")) fail("Server reported a chat stream error.");
+    read_metrics(root, metrics);
+    auto* choices = array(member(root, "choices"));
+    if (!json_array_get_length(choices)) return; // Final usage-only chunk.
+    if (json_array_get_length(choices) != 1 || !finish.empty()) fail("Unexpected streamed choice.");
+    auto* choice = object(json_array_get_element(choices, 0));
+    if (present(choice, "index")) number(choice, "index", 0, 0);
+    started = true;
+    if (present(choice, "finish_reason")) finish = string(choice, "finish_reason");
+    if (!present(choice, "delta") && !finish.empty()) return;
+    auto* delta = object(member(choice, "delta"));
+    if (present(delta, "tool_calls")) {
+      auto* parts = array(member(delta, "tool_calls"));
+      for (guint i = 0; i < json_array_get_length(parts); ++i) {
+        auto* part = object(json_array_get_element(parts, i));
+        auto& call = calls[number(part, "index", 0, 3)];
+        if (present(part, "type")) {
+          call.type = string(part, "type");
+          if (call.type != "function") fail("Unsupported streamed tool call type.");
+        }
+        append(part, "id", call.tool.id, 128);
+        if (present(part, "function")) {
+          auto* fn = object(member(part, "function"));
+          append(fn, "name", call.tool.name, 64);
+          append(fn, "arguments", call.tool.arguments, max_tool_arguments_bytes);
+        }
+      }
+    }
+    if (present(delta, "content")) {
+      auto text = string(delta, "content");
+      if (text.empty()) return;
+      if (answer.text.empty()) first_token = std::chrono::steady_clock::now();
+      if (answer.text.size() + text.size() > max_message_bytes) fail("Oversized streamed text.");
+      answer.text += text;
+      if (preview && calls.empty()) preview(text);
+    }
+  }
+  bool feed(std::string_view bytes) {
+    for (char c : bytes) {
+      const bool skip = cr && c == '\n';
+      cr = c == '\r';
+      if (skip) continue;
+      if (!cr && c != '\n') {
+        if (!c || line.size() + data.size() >= 1024 * 1024) fail("Invalid or oversized chat event.");
+        line += c;
+        continue;
+      }
+      if (line.empty() && !data.empty()) {
+        data.pop_back();
+        if (data == "[DONE]") {
+          if (!calls.empty() && finish != "tool_calls") fail("Incomplete streamed tool call.");
+          if (finish == "tool_calls" && calls.empty()) fail("Missing streamed tool call.");
+          if (!finish.empty() && finish != "stop" && finish != "length" && finish != "tool_calls")
+            fail("Model did not complete the response.");
+          return true;
+        }
+        if (!data.empty()) event();
+        data.clear();
+      } else if (line.starts_with("data:")) {
+        data.append(line, line.starts_with("data: ") ? 6 : 5);
+        data += '\n';
+      }
+      line.clear();
+    }
+    return false;
+  }
+};
 int local_day() {
   auto* now = g_date_time_new_now_local();
   if (!now) fail("Cannot determine the local date for the token budget.");
@@ -248,7 +370,7 @@ void save_usage(const DailyBudget& daily, int day, std::uint64_t total) {
   write(daily.path, b.finish());
 }
 Message request(const Runtime& r, const std::vector<Message>& messages, int allowance, GCancellable* cancel,
-    bool allow_tools = false, bool finish_tools = false, ReplyMetrics* metrics = nullptr) {
+    bool allow_tools = false, bool finish_tools = false, ReplyMetrics* metrics = nullptr, const ReplyDelta& preview = {}) {
   if (g_cancellable_is_cancelled(cancel)) fail("Request cancelled.");
   const auto& s = r.settings;
   const auto schema = allow_tools && tools_enabled(s) ? tool_definitions(s) : std::string{};
@@ -264,7 +386,11 @@ Message request(const Runtime& r, const std::vector<Message>& messages, int allo
     allowance = std::min(allowance, static_cast<int>(limit - used - estimate));
   }
   Builder b;
-  b.begin(); b.text("model", s.model); b.boolean("stream", false); b.integer("max_tokens", allowance);
+  const bool streaming = s.streaming && !summarizing;
+  b.begin(); b.text("model", s.model); b.boolean("stream", streaming); b.integer("max_tokens", allowance);
+  if (streaming) {
+    b.key("stream_options"); b.begin(); b.boolean("include_usage", true); b.end();
+  }
   if (!schema.empty()) {
     Document definitions(schema);
     b.key("tools"); json_builder_add_value(b.b.get(), json_node_copy(definitions.root()));
@@ -282,58 +408,71 @@ Message request(const Runtime& r, const std::vector<Message>& messages, int allo
   }
   b.end_array(); b.end();
   const auto body = b.finish();
-  const auto started = std::chrono::steady_clock::now();
-  const auto response = transport(s, "POST", endpoint(s), body, cancel);
-  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-  Document doc(response);
-  auto* root = object(doc.root());
   ReplyMetrics summary_metrics;
   if (!metrics) metrics = &summary_metrics;
-  metrics->elapsed_seconds = elapsed;
-  if (json_object_has_member(root, "usage")) {
-    if (auto* u = json_object_get_member(root, "usage"); u && JSON_NODE_HOLDS_OBJECT(u)) {
-      auto* usage = json_node_get_object(u);
-      if (auto p = optional_count(usage, "prompt_tokens")) metrics->input_tokens = *p;
-      if (auto c = optional_count(usage, "completion_tokens")) metrics->output_tokens = *c;
-    }
-  }
-  if (json_object_has_member(root, "timings")) {
-    if (auto* tm = json_object_get_member(root, "timings"); tm && JSON_NODE_HOLDS_OBJECT(tm)) {
-      if (auto r = optional_rate(json_node_get_object(tm), "predicted_per_second"))
-        metrics->tokens_per_second = *r;
-    }
-  }
-  auto* choices = array(member(root, "choices"));
-  if (json_array_get_length(choices) == 0) fail("Server returned no choices.");
-  auto* choice = object(json_array_get_element(choices, 0));
-  auto* message = object(member(choice, "message"));
   Message answer{"assistant", ""};
-  if (json_object_has_member(message, "content") && !JSON_NODE_HOLDS_NULL(member(message, "content")))
-    answer.text = string(message, "content");
-  // Record each response independently so later failures, cancellations and
-  // summary retries do not discard the work already performed.
-  const bool estimated = metrics->input_tokens < 0 || metrics->output_tokens < 0;
-  if (metrics->input_tokens < 0) metrics->input_tokens = static_cast<int>(estimate);
-  if (metrics->output_tokens < 0) {
-    if (json_object_has_member(message, "tool_calls") && !JSON_NODE_HOLDS_NULL(member(message, "tool_calls"))) {
-      auto* calls = json_to_string(member(message, "tool_calls"), FALSE);
-      metrics->output_tokens = static_cast<int>(tokens(r, calls));
-      g_free(calls);
-    } else metrics->output_tokens = 0;
-    metrics->output_tokens += static_cast<int>(tokens(r, answer.text));
+  ReplyStream stream(*metrics, preview, answer);
+  const auto account = [&] {
+    const bool estimated = metrics->input_tokens < 0 || metrics->output_tokens < 0;
+    if (metrics->input_tokens < 0) metrics->input_tokens = static_cast<int>(estimate);
+    if (metrics->output_tokens < 0) {
+      metrics->output_tokens = static_cast<int>(tokens(r, answer.text));
+      for (const auto& [index, call] : stream.calls)
+        metrics->output_tokens += static_cast<int>(tokens(r, call.tool.id + call.tool.name + call.tool.arguments) + 32);
+    }
+    const auto input = static_cast<std::uint64_t>(metrics->input_tokens);
+    const auto output = static_cast<std::uint64_t>(metrics->output_tokens);
+    if (auto* info = r.info) {
+      ++info->requests;
+      info->input_tokens += input;
+      info->output_tokens += output;
+      info->estimated |= estimated;
+      if (summarizing) { ++info->summaries; info->summary_tokens += input + output; }
+      info->priced = s.input_price || s.output_price;
+      info->cost_usd += (static_cast<double>(input) * s.input_price + static_cast<double>(output) * s.output_price) / 1e12;
+    }
+    if (r.daily) save_usage(*r.daily, day, used + input + output);
+  };
+  const auto started = std::chrono::steady_clock::now();
+  std::function<bool(std::string_view)> events;
+  if (streaming) events = [&](std::string_view bytes) { return stream.feed(bytes); };
+  std::string response;
+  try {
+    response = transport(s, "POST", endpoint(s), body, cancel, events);
+  } catch (...) {
+    // A cancelled or interrupted generation may still be billed.
+    if (stream.started || metrics->input_tokens >= 0 || metrics->output_tokens >= 0) account();
+    throw;
   }
-  const auto input = static_cast<std::uint64_t>(metrics->input_tokens);
-  const auto output = static_cast<std::uint64_t>(metrics->output_tokens);
-  if (auto* info = r.info) {
-    ++info->requests;
-    info->input_tokens += input;
-    info->output_tokens += output;
-    info->estimated |= estimated;
-    if (summarizing) { ++info->summaries; info->summary_tokens += input + output; }
-    info->priced = s.input_price || s.output_price;
-    info->cost_usd += (static_cast<double>(input) * s.input_price + static_cast<double>(output) * s.output_price) / 1e12;
+  metrics->elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  if (!stream.started) {
+    // Some compatible servers ignore stream=true and return ordinary JSON.
+    Document doc(response);
+    auto* root = object(doc.root());
+    read_metrics(root, *metrics);
+    auto* choices = array(member(root, "choices"));
+    if (json_array_get_length(choices) == 0) fail("Server returned no choices.");
+    auto* message = object(member(object(json_array_get_element(choices, 0)), "message"));
+    if (ReplyStream::present(message, "content")) answer.text = string(message, "content");
+    if (ReplyStream::present(message, "tool_calls")) {
+      auto* calls = array(member(message, "tool_calls"));
+      if (json_array_get_length(calls) > 4 && !finish_tools) fail("Model requested more than four tools at once.");
+      for (guint i = 0; !finish_tools && i < json_array_get_length(calls); ++i) {
+        auto* call = object(json_array_get_element(calls, i));
+        auto* function = object(member(call, "function"));
+        stream.calls[i] = {{string(call, "id"), string(function, "name"), string(function, "arguments"), ""}, string(call, "type")};
+      }
+      if (metrics->output_tokens < 0) {
+        auto* raw = json_to_string(member(message, "tool_calls"), FALSE);
+        metrics->output_tokens = static_cast<int>(tokens(r, raw) + tokens(r, answer.text));
+        g_free(raw);
+      }
+    }
+  } else if (r.info && !answer.text.empty() && stream.calls.empty()) {
+    r.info->first_token_seconds = std::chrono::duration<double>(stream.first_token - started).count();
   }
-  if (r.daily) save_usage(*r.daily, day, used + input + output);
+  account();
+  if (g_cancellable_is_cancelled(cancel)) fail("Request cancelled.");
   if (finish_tools) {
     // Some local models ignore tool_choice. Never execute their extra calls or
     // lose the successful results already collected for this reply.
@@ -341,22 +480,17 @@ Message request(const Runtime& r, const std::vector<Message>& messages, int allo
     if (answer.text.empty()) answer.text = "The model did not provide a final answer after reaching the tool limit. The collected tool results are shown above; no additional tools were run.";
     return answer;
   }
-  if (json_object_has_member(message, "tool_calls") && !JSON_NODE_HOLDS_NULL(member(message, "tool_calls"))) {
-    auto* calls = array(member(message, "tool_calls"));
-    if (json_array_get_length(calls) > 4) fail("Model requested more than four tools at once.");
-    if (json_array_get_length(calls) && (!allow_tools || !tools_enabled(s))) fail("Model requested tools when tools are disabled.");
-    for (guint i = 0; i < json_array_get_length(calls); ++i) {
-      auto* call = object(json_array_get_element(calls, i));
-      if (string(call, "type") != "function") fail("Unsupported tool call type.");
-      auto* function = object(member(call, "function"));
-      ToolUse tool{string(call, "id"), string(function, "name"), string(function, "arguments"), ""};
-      if (tool.id.empty() || tool.id.size() > 128 || tool.name.empty() || tool.name.size() > 64 || tool.arguments.size() > max_tool_arguments_bytes)
-        fail("Invalid tool call metadata.");
-      for (unsigned char c : tool.id) if (!g_ascii_isalnum(c) && c != '_' && c != '-') fail("Invalid tool call ID.");
-      if (std::any_of(answer.tools.begin(), answer.tools.end(), [&](const auto& prev) { return prev.id == tool.id; })) fail("Duplicate tool call ID.");
-      answer.tools.push_back(std::move(tool));
-    }
+  if (!stream.calls.empty() && (!allow_tools || !tools_enabled(s))) fail("Model requested tools when tools are disabled.");
+  for (auto& [index, call] : stream.calls) {
+    if (index != static_cast<int>(answer.tools.size()) || call.type != "function") fail("Invalid tool call index or type.");
+    auto& tool = call.tool;
+    if (tool.id.empty() || tool.id.size() > 128 || tool.name.empty() || tool.name.size() > 64 || tool.arguments.size() > max_tool_arguments_bytes)
+      fail("Invalid tool call metadata.");
+    for (unsigned char c : tool.id) if (!g_ascii_isalnum(c) && c != '_' && c != '-') fail("Invalid tool call ID.");
+    if (std::any_of(answer.tools.begin(), answer.tools.end(), [&](const auto& prev) { return prev.id == tool.id; })) fail("Duplicate tool call ID.");
+    answer.tools.push_back(std::move(tool));
   }
+  if (!answer.tools.empty() && preview) preview({});
   if ((answer.text.empty() && answer.tools.empty()) || answer.text.size() > max_message_bytes) fail("Server returned empty or oversized chat text.");
   return answer;
 }
@@ -729,6 +863,7 @@ Settings profile_settings(JsonObject* o) {
   else if (s.url == "https://generativelanguage.googleapis.com/v1beta/openai") s.provider = "google";
   else s.provider = "custom";
   if (json_object_has_member(o, "tls_ca_file")) s.tls_ca_file = string(o, "tls_ca_file");
+  if (json_object_has_member(o, "streaming")) s.streaming = flag("streaming");
   s.ignore_tls_errors = flag("ignore_tls_errors");
   s.file_search = flag("file_search"); s.system_information = flag("system_information");
   s.package_queries = flag("package_queries"); s.web_search = flag("web_search");
@@ -740,6 +875,7 @@ Settings profile_settings(JsonObject* o) {
 void profile_settings(Builder& b, const Settings& s) {
   b.begin(); b.text("provider", s.provider); b.text("url", s.url); b.text("model", s.model);
   b.text("token", s.authenticate ? s.token : ""); b.boolean("authenticate", s.authenticate);
+  b.boolean("streaming", s.streaming);
   b.text("tls_ca_file", s.tls_ca_file); b.boolean("ignore_tls_errors", s.ignore_tls_errors);
   b.integer("port", s.port); b.integer("context", s.context); b.integer("reply", s.reply);
   b.integer("tool_rounds", s.tool_rounds); b.integer("tool_calls", s.tool_calls); b.integer("request_timeout", s.request_timeout);
@@ -908,7 +1044,7 @@ void save_threads(const std::filesystem::path& path, const std::vector<Thread>& 
   }
   b.end_array(); b.end(); write(path, b.finish());
 }
-Thread complete(const Settings& configured, Thread t, GCancellable* cancel, ContextInfo* info, const ToolConfirm& confirm, const Progress& progress, const DailyBudget* daily) {
+Thread complete(const Settings& configured, Thread t, GCancellable* cancel, ContextInfo* info, const ToolConfirm& confirm, const Progress& progress, const DailyBudget* daily, const ReplyDelta& preview) {
   validate(configured);
   if (configured.model.empty()) fail("Set the model name in Settings first.");
   if (t.messages.empty() || t.messages.back().role != "user" || t.compacted > t.messages.size() || t.compacted % 2)
@@ -951,7 +1087,7 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
     const bool exhausted = round >= static_cast<unsigned>(s.tool_rounds) || final.tools.size() >= static_cast<std::size_t>(s.tool_calls);
     if (exhausted) messages.front().text += " The tool budget for this reply is exhausted. Answer now using the results already available. State what you found and what remains unresolved. Do not guess or request more tools.";
     ReplyMetrics round_metrics;
-    auto answer = request(r, messages, s.reply, cancel, !exhausted, exhausted, &round_metrics);
+    auto answer = request(r, messages, s.reply, cancel, !exhausted, exhausted, &round_metrics, preview);
     total_output_tokens += round_metrics.output_tokens;
     total_elapsed += round_metrics.elapsed_seconds;
     if (round_metrics.tokens_per_second > 0.0) reported_tps = round_metrics.tokens_per_second;

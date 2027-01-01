@@ -32,6 +32,10 @@ The default endpoint is http://localhost/v1 on port 11434 (Ollama).
 For llama.cpp use port 8080; for LiteLLM use port 4000 with bearer token
 authentication; for OpenAI, Mistral AI, Google AI (Gemini), or Google Cloud
 Vertex AI use port 0 with an API key or bearer token.
+Leave a saved bearer token or Brave API key field blank to retain its value.
+Enter a new key to replace it.
+To remove a bearer token, turn off authentication and save.
+To remove a Brave key, select Remove saved key in Tools and save.
 Port zero preserves the URL port or the scheme default.
 Use Refresh models to populate the editable model dropdown from /v1/models.
 The base path defaults to /v1; /chat/completions is appended for chat
@@ -40,7 +44,15 @@ requests.
 Select conversations on the left or create a new conversation.
 Control+Enter sends a message; Enter inserts a newline.
 Whitespace alone does not send a message or replace an unanswered message.
+Replies stream into the transcript as plain text by default.
+Disable Stream replies as they arrive in Settings / Connection for a
+server that rejects streaming or stream usage reporting.
+Servers that return ordinary JSON display the entire reply at once.
+Summaries always use ordinary JSON.
 Stop cancels a request.
+Cancellation or a broken stream discards the preview and leaves the
+message unanswered.
+Chat waits for the entire stream before asking for tool approval.
 With an empty editor, Send / Retry retries the last unanswered message.
 Entering replacement text edits that pending message.
 Only one request runs at a time.
@@ -98,6 +110,9 @@ The context setting does not reconfigure the server.
 Choose Stats to open a session statistics window showing per-model reply
 counts, input/output/total tokens, summary counts, cost estimates and
 average tokens per second.
+For streamed replies, the first token time measures the interval from
+starting the final request to receiving its first text fragment.
+Stats shows the average of these times for each model.
 Automatic and manual summaries, summary retries and intermediate tool rounds
 contribute to the totals.
 Summary requests do not count as user replies.
@@ -109,7 +124,7 @@ Reset stats.
 Chat estimates prompt overhead before each model request, reduces the reply
 allowance when needed, and stops if a request cannot fit.
 Usage comes from the server when available, with estimates for missing
-counts.
+counts, including text received before a stream was interrupted.
 Cancelled or failed requests without a usable response can incur provider
 charges.
 Provider bills may differ from the local estimate.
@@ -119,7 +134,6 @@ Leave both at zero to omit cost estimates.
 The estimate uses the rates at request time and excludes separate search
 fees, discounts and taxes.
 .Pp
-Responses are displayed as plain text after generation completes.
 The Tools settings tab optionally enables filename search, system
 information (OS, CPU, memory, disk space, process count and load), read-only
 mport (MidnightBSD), pkg (FreeBSD), or apt/dpkg (Debian/Ubuntu) package
@@ -189,7 +203,9 @@ field limits that loading enforces, so history written by this program
 reloads.
 History is limited to 16 MiB and 1000 conversations; delete older
 conversations when the limit is reached.
-Responses are limited to 1 MiB.
+Ordinary responses are limited to 1 MiB.
+Streaming responses allow up to 16 MiB including event framing, with
+a 1 MiB event limit and a 256 KiB limit on decoded reply text.
 .Sh SEE ALSO
 .Xr midnight-wm 1 ,
 .Xr midnightbsd-search 1

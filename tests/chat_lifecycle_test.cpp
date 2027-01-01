@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
-// Exercise the real GTK conversation actions without a network dependency.
+// Exercise the real GTK conversation actions with a local streaming fixture.
 #define main midnight_chat_application_main
 #include "../src/chat.cpp"
 #undef main
 #include <iostream>
+#include <fstream>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -28,6 +29,48 @@ void answer(int response = GTK_RESPONSE_OK) {
     return answered ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
   }, GINT_TO_POINTER(response));
 }
+GtkWidget* brave_entry(GtkWidget* widget) {
+  if (GTK_IS_ENTRY(widget) && !g_strcmp0(atk_object_get_name(gtk_widget_get_accessible(widget)), "Brave API key"))
+    return widget;
+  if (!GTK_IS_CONTAINER(widget)) return nullptr;
+  auto* children = gtk_container_get_children(GTK_CONTAINER(widget));
+  GtkWidget* result = nullptr;
+  for (auto* item = children; item && !result; item = item->next) result = brave_entry(GTK_WIDGET(item->data));
+  g_list_free(children);
+  return result;
+}
+void save_brave_key(Chat& chat, const char* key) {
+  struct Edit { const char* key; bool submitted{}, failed{}; } edit{key};
+  const auto source = g_idle_add(+[](gpointer data) -> gboolean {
+    auto& edit = *static_cast<Edit*>(data);
+    auto* windows = gtk_window_list_toplevels();
+    for (auto* item = windows; item; item = item->next) {
+      auto* w = GTK_WIDGET(item->data);
+      if (!GTK_IS_DIALOG(w) || !gtk_widget_get_visible(w)) continue;
+      if (GTK_IS_MESSAGE_DIALOG(w)) {
+        edit.failed = true;
+        gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_CLOSE);
+      } else if (edit.failed) {
+        gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_CANCEL);
+      } else if (!edit.submitted) {
+        auto* field = brave_entry(w);
+        if (!field || *gtk_entry_get_text(GTK_ENTRY(field))) {
+          edit.failed = true;
+          break;
+        }
+        gtk_entry_set_text(GTK_ENTRY(field), edit.key);
+        edit.submitted = true;
+        gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_OK);
+      } else continue;
+      break;
+    }
+    g_list_free(windows);
+    return G_SOURCE_CONTINUE;
+  }, &edit);
+  chat.configure();
+  g_source_remove(source);
+  require(edit.submitted && !edit.failed, "Brave key save failed");
+}
 void remove(Chat& chat, int response = GTK_RESPONSE_OK) {
   answer(response);
   chat.delete_thread();
@@ -36,6 +79,23 @@ void remove(Chat& chat, int response = GTK_RESPONSE_OK) {
 int main(int argc, char** argv) {
   try {
     gtk_init(&argc, &argv);
+    require(argc == 3, "Run through tests/chat_lifecycle_test.py with isolated settings and a local server");
+    auto* secret = gtk_entry_new();
+    g_object_ref_sink(secret);
+    setup_secret(secret, true);
+    require(!gtk_entry_get_visibility(GTK_ENTRY(secret)) &&
+        !*gtk_entry_get_text(GTK_ENTRY(secret)) && edited_secret(secret, "saved", "Bearer token") == "saved",
+        "Saved credential appeared in the editable buffer or was lost");
+    for (const auto* mask : {"********", "••••••", "●●●●●●", " \t", "key\nnext", "key\u200bpart", "clé"}) {
+      gtk_entry_set_text(GTK_ENTRY(secret), mask);
+      bool rejected = false;
+      try { (void)edited_secret(secret, "saved", "Bearer token"); }
+      catch (const std::runtime_error&) { rejected = true; }
+      require(rejected, "Accepted an invalid credential");
+    }
+    gtk_entry_set_text(GTK_ENTRY(secret), "replacement");
+    require(edited_secret(secret, "saved", "Bearer token") == "replacement", "Credential replacement failed");
+    g_object_unref(secret);
     Chat chat;
     chat.app = gtk_application_new("org.midnightbsd.ChatLifecycleTest", G_APPLICATION_NON_UNIQUE);
     require(g_application_register(G_APPLICATION(chat.app), nullptr, nullptr), "Application registration failed");
@@ -78,10 +138,20 @@ int main(int argc, char** argv) {
     const auto first_server = chat.profiles.selected;
     auto second = new_server_profile("Second server");
     second.settings.model = "second-model";
+    second.settings.provider = "litellm";
+    second.settings.url = "https://localhost/v1";
+    second.settings.port = 4000;
     second.settings.authenticate = true; second.settings.token = "second-secret";
     const auto second_id = second.id;
     auto updated = chat.edited_profiles(); updated.selected = second_id; updated.servers.push_back(second);
     chat.commit_profiles(std::move(updated));
+    save_brave_key(chat, "dummy-first-key");
+    save_brave_key(chat, "\u200b \tbrave-key_123==\u00a0\r\n");
+    save_brave_key(chat, "");
+    const auto persisted = load_server_profiles(chat.settings_path);
+    require(persisted.servers.at(1).settings.search_token == "brave-key_123==" &&
+        persisted.servers.at(1).settings.token == "second-secret" &&
+        persisted.servers.front().settings.search_token.empty(), "Search key corrupted or copied across profiles");
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(chat.model), "second-only-model");
     chat.switch_server(first_server);
     require(chat.selected == conversation && contents(chat.input) == "Unsent server-switch draft" &&
@@ -162,6 +232,41 @@ int main(int argc, char** argv) {
     remove(chat);
     require(chat.threads.empty() && chat.selected.empty() && chat.drafts.empty() && contents(chat.input).empty(),
         "Deleting the final conversation left draft state behind");
+    chat.new_thread();
+    const auto pending = chat.selected;
+    chat.settings.url = "http://127.0.0.1/v1";
+    chat.settings.port = std::stoi(argv[1]);
+    gtk_entry_set_text(model_entry, "fixture");
+    edit(chat, "Streaming check");
+    answer(GTK_RESPONSE_ACCEPT);
+    chat.start(false);
+    const auto wait_for = [](auto ready) {
+      const auto deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+      while (!ready() && g_get_monotonic_time() < deadline) {
+        g_main_context_iteration(nullptr, FALSE);
+        g_usleep(1000);
+      }
+      require(ready(), "Timed out waiting for stream");
+    };
+    auto preview_visible = [&] { return contents(chat.transcript).ends_with("Partial reply"); };
+    wait_for(preview_visible);
+    chat.new_thread(true);
+    require(!preview_visible(), "Preview leaked across conversations");
+    chat.select(pending); chat.render();
+    require(preview_visible() && load_threads(chat.history_path).front().messages.size() == 1,
+        "Preview lost on switch or written to disk");
+    gtk_button_clicked(GTK_BUTTON(chat.stop));
+    wait_for([&] { return !chat.cancellable; });
+    require(!preview_visible() && chat.current()->messages.size() == 1 &&
+        chat.model_stats.at("fixture").estimated && !chat.model_stats.at("fixture").replies,
+        "Failed to discard partial reply or account for cancelled generation");
+    chat.start(false);
+    wait_for(preview_visible);
+    std::ofstream(argv[2]).put('1');
+    wait_for([&] { return !chat.cancellable; });
+    require(contents(chat.transcript).ends_with("Assistant\nPartial reply completed\n\n") &&
+        load_threads(chat.history_path).front().messages.back().text == "Partial reply completed" &&
+        chat.model_stats.at("fixture").first_token_samples == 1, "Stream completion or timing failed");
     gtk_widget_destroy(chat.window);
     while (g_main_context_iteration(nullptr, FALSE)) {}
     g_object_unref(chat.app);

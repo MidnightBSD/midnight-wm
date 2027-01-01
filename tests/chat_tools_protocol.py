@@ -73,13 +73,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.respond({'choices': [{'message': {'content': None, 'tool_calls': [
                 {'id': 'repeat_' + str(len(tools)), 'type': 'function', 'function': {'name': 'web_search', 'arguments': args}}]}}]})
             return
-        if model == 'fixture-confirm':
+        if model in ('fixture-confirm', 'fixture-tool-drop', 'fixture-tool-truncated'):
             if len(tools) >= 2:
                 self.respond({'choices': [{'message': {'content': 'Confirmed flow'}}]})
                 return
             name, args = ('system_information', '{}') if not tools else ('web_search', '{"query":"fixture query"}')
-            self.respond({'choices': [{'message': {'content': None, 'tool_calls': [
-                {'id': 'confirm_' + str(len(tools)), 'type': 'function', 'function': {'name': name, 'arguments': args}}]}}]})
+            assert request['stream']
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for call in [{'index': 0, 'id': 'confirm_' + str(len(tools)), 'type': 'function',
+                          'function': {'name': name[:4], 'arguments': args[:1]}},
+                         {'index': 0, 'function': {'name': name[4:], 'arguments': args[1:]}}]:
+                chunk = {'choices': [{'index': 0, 'delta': {'tool_calls': [call]}}]}
+                self.wfile.write(b'data: ' + json.dumps(chunk).encode() + b'\n\n')
+            if model == 'fixture-tool-drop':
+                return
+            if model == 'fixture-tool-truncated':
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n')
+                return
+            self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n')
             return
         if model == 'fixture-large':
             name, args = 'web_search', '{"query":"large"}'

@@ -226,6 +226,7 @@ try:
     run('import', '-window', window, str(root / 'chat.png'))
     key('alt+e')
     dialog = until(lambda: visible('Chat Settings'), 'settings missing')
+    key('alt+v')  # Disable streaming for this profile.
     key('alt+d'); key('ctrl+a'); type_text('1200')
     run('import', '-window', dialog, str(root / 'settings.png'))
     key('ctrl+Page_Down')
@@ -240,6 +241,7 @@ try:
     saved_profiles = json.loads(settings.read_text())
     saved = next(item['settings'] for item in saved_profiles['servers'] if item['id'] == saved_profiles['selected_server'])
     assert saved['url'] == args.live
+    assert saved['streaming'] is False
     assert saved['request_timeout'] == 1200
     assert saved_profiles['daily_limit'] == 200000
     assert saved['input_price'] == 2250000 and saved['output_price'] == 5000000
@@ -274,7 +276,15 @@ try:
         key('alt+n'); key('ctrl+a'); type_text('Second renamed')
         key('alt+s')
         until(lambda: not visible('Chat Settings'), 'Renamed server did not save', timeout=10)
-        assert json.loads(settings.read_text())['servers'][1]['name'] == 'Second renamed'
+        renamed = json.loads(settings.read_text())['servers'][1]
+        assert renamed['name'] == 'Second renamed'
+        assert renamed['settings']['token'] == 'second-secret'
+        key('alt+e')
+        until(lambda: visible('Chat Settings'), 'Token settings did not open')
+        key('alt+t'); type_text('replacement-secret')  # No select-all needed.
+        key('alt+s')
+        until(lambda: not visible('Chat Settings'), 'Token replacement failed')
+        assert json.loads(settings.read_text())['servers'][1]['settings']['token'] == 'replacement-secret'
         key('alt+v'); key('Home'); key('Return')
         until(lambda: json.loads(settings.read_text())['selected_server'] == saved_profiles['servers'][0]['id'],
               'Original server was not selected', timeout=10)
@@ -343,7 +353,7 @@ try:
         run('xdotool', 'mousemove', str(g['X'] + g['WIDTH'] - 45), str(g['Y'] + g['HEIGHT'] - 22), 'click', '1')
         until(lambda: len(json.loads(settings.read_text())['servers']) == 1, 'Server removal did not save', timeout=10)
         assert threads() == before, 'Removing server changed conversations'
-        assert 'second-secret' not in settings.read_text(), 'Removed server credentials remain saved'
+        assert 'replacement-secret' not in settings.read_text(), 'Removed server credentials remain saved'
     key('alt+x')
     dialog = until(lambda: visible('Confirm conversation change'), 'confirmation missing', timeout=10)
     run('xdotool', 'windowactivate', '--sync', dialog)
