@@ -74,6 +74,17 @@ struct Message {
   std::string role, text;
   std::vector<ToolUse> tools{};
 };
+struct Alternative {
+  std::string prompt;
+  Message answer;
+};
+// The selected turn lives in messages. Only that turn can enter API requests,
+// summaries and token estimates. Other versions are ordered by creation.
+struct Versions {
+  std::size_t selected{};
+  std::vector<Alternative> others;
+};
+inline constexpr std::size_t max_versions = 32;
 struct Thread {
   std::string id, title{"New conversation"}, summary;
   std::size_t compacted{};
@@ -83,9 +94,15 @@ struct Thread {
   std::vector<Message> messages;
   // First message included in the summary, excluding pre-reset history.
   std::size_t summary_start{};
+  std::map<std::size_t, Versions> versions; // Indexed by assistant message.
+  bool can_regenerate() const {
+    return messages.size() >= compacted + 2 && messages.size() % 2 == 0;
+  }
+  void select_version(std::size_t position);
+  void prepare_replacement(const std::string& prompt);
   // Per-session state, never written to the transcript.
   bool temporary{};
-  std::string approved_destination;
+  std::string approved_destination, retry_prompt;
 };
 bool has_message_text(std::string_view text);
 // Throw std::runtime_error on invalid input, storage, protocol or transport errors.

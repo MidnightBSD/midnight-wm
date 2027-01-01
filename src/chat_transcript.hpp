@@ -10,6 +10,7 @@ class Transcript {
   struct ReplyRange { int begin, end; std::size_t index; };
   std::vector<ReplyRange> replies;
   std::vector<TextSpan> actions;
+  GtkTextView* view{};
   GtkTextBuffer* buffer{};
   int preview_start{};
   std::size_t history_actions{};
@@ -18,7 +19,8 @@ class Transcript {
   void apply(TextSpan span, int base);
 public:
   void init(GtkTextView* view);
-  void render(const Thread* thread, bool formatted);
+  using Controls = std::function<GtkWidget*(std::size_t)>;
+  void render(const Thread* thread, bool formatted, const Controls& controls = {});
   void clear_preview();
   void update_preview(const std::string& source, std::string_view delta);
   std::string link(int offset) const;

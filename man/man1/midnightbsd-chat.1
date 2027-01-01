@@ -48,6 +48,7 @@ Whitespace alone does not send a message or replace an unanswered message.
 Replies stream into the transcript with Markdown formatting enabled.
 Clear the Markdown checkbox beside Stop to view the original text.
 The setting lasts for the session.
+Use Copy code above a code block to copy the text without Markdown fences.
 Right-click a completed reply for Copy Markdown or formatted code for Copy code.
 Formatting supports CommonMark, simple strikethrough and rectangular pipe
 tables with plain-text cells.
@@ -68,6 +69,15 @@ message unanswered.
 Chat waits for the entire stream before asking for tool approval.
 With an empty editor, Send / Retry retries the last unanswered message.
 Entering replacement text edits that pending message.
+The Retry button below the message preserves any draft in the editor.
+.Pp
+Regenerate requests another answer to the latest question.
+Edit and resend lets you revise that question first.
+The previous version remains selected if the request fails or is stopped.
+Use the arrows to select a question and answer for future requests.
+Chat keeps up to 32 versions per turn, including tool results.
+View versions shows earlier turns in a read-only dialog.
+.Pp
 Only one request runs at a time.
 Before sending, retrying or compacting, review the destination.
 Send once authorizes one operation, including model calls required for the

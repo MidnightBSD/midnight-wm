@@ -12,11 +12,17 @@ namespace {
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
 }
+GtkWidget* control(GtkWidget*, const char*);
+void click(Chat& chat, const char* name) {
+  auto* button = control(chat.transcript, name);
+  if (!button || !gtk_widget_is_sensitive(button)) throw std::runtime_error(std::string("Missing button ") + name);
+  gtk_button_clicked(GTK_BUTTON(button));
+}
 void check_markdown(Chat& chat) {
   const std::string raw =
       "# 計画\n\n**Bold** and *italic*, ~~obsolete~~ and `inline`.\n\n"
       "> Quote\n\n1. First\n2. Second\n   - Nested\n\n---\n\n"
-      "```sh\necho '<b>**literal**</b>'\n```\n\n"
+      "```sh\n  echo '<b>**literal**</b>'  \n\techo 海\n```\n\n"
       "| Item | Qty |\n| --- | ---: |\n| 海 | 1 |\n\n"
       "[Docs](https://example.org/help) [Unsafe](file:///tmp/test) "
       "![Alt](https://example.org/pixel.png) <b>literal</b>";
@@ -32,6 +38,11 @@ void check_markdown(Chat& chat) {
       !text.contains("pixel.png") && text.contains("<b>literal</b>"), "Markdown rendering failed");
   auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(chat.transcript));
   const auto offset = [&](const char* value) {
+    GtkTextIter first, last;
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    auto* slice = gtk_text_buffer_get_slice(buffer, &first, &last, TRUE);
+    const std::string text(slice); // Include GTK child anchors in character offsets.
+    g_free(slice);
     const auto pos = text.find(value);
     require(pos != std::string::npos, "Missing transcript text");
     return static_cast<int>(g_utf8_strlen(text.data(), pos));
@@ -97,7 +108,7 @@ void check_markdown(Chat& chat) {
     if (!code && std::strcmp(label, "Copy Markdown")) continue;
     gtk_menu_item_activate(menu_item);
     auto* value = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
-    require(value && std::string(value) == (code ? "echo '<b>**literal**</b>'" : raw), "Incorrect copied text");
+    require(value && std::string(value) == (code ? "  echo '<b>**literal**</b>'  \n\techo 海" : raw), "Incorrect copied text");
     g_free(value);
     ++checked;
   }
@@ -105,7 +116,14 @@ void check_markdown(Chat& chat) {
   gtk_widget_destroy(popup);
   g_object_unref(popup);
   require(checked == 2, "Missing Markdown copy actions");
+  require(control(chat.transcript, "sh"), "Missing code language");
+  click(chat, "Copy code");
+  auto* copied = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+  require(copied && std::string(copied) == "  echo '<b>**literal**</b>'  \n\techo 海" &&
+      control(chat.transcript, "Copied ✓"), "Copy button failed");
+  g_free(copied);
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chat.markdown), FALSE);
+  require(!control(chat.transcript, "Copy code"), "Copy button in plain mode");
   require(contents(chat.transcript).contains(raw) && chat.display.link(offset("Docs")).empty(), "Plain text failed");
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chat.markdown), TRUE);
   require(messages.back().text == raw && contents(chat.transcript) == text, "Rendering changed source");
@@ -177,14 +195,14 @@ void answer(int response = GTK_RESPONSE_OK) {
     return answered ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
   }, GINT_TO_POINTER(response));
 }
-GtkWidget* brave_control(GtkWidget* widget, const char* name) {
-  if ((GTK_IS_ENTRY(widget) || GTK_IS_CHECK_BUTTON(widget)) &&
+GtkWidget* control(GtkWidget* widget, const char* name) {
+  if ((GTK_IS_ENTRY(widget) || GTK_IS_BUTTON(widget) || GTK_IS_TEXT_VIEW(widget) || GTK_IS_LABEL(widget)) &&
       !g_strcmp0(atk_object_get_name(gtk_widget_get_accessible(widget)), name))
     return widget;
   if (!GTK_IS_CONTAINER(widget)) return nullptr;
   auto* children = gtk_container_get_children(GTK_CONTAINER(widget));
   GtkWidget* result = nullptr;
-  for (auto* item = children; item && !result; item = item->next) result = brave_control(GTK_WIDGET(item->data), name);
+  for (auto* item = children; item && !result; item = item->next) result = control(GTK_WIDGET(item->data), name);
   g_list_free(children);
   return result;
 }
@@ -202,14 +220,14 @@ void save_brave_key(Chat& chat, const char* key) {
       } else if (edit.failed) {
         gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_CANCEL);
       } else if (!edit.submitted) {
-        auto* field = brave_control(w, "Brave API key");
+        auto* field = control(w, "Brave API key");
         if (!field || *gtk_entry_get_text(GTK_ENTRY(field))) {
           edit.failed = true;
           break;
         }
         if (edit.key) gtk_entry_set_text(GTK_ENTRY(field), edit.key);
         else {
-          auto* remove = brave_control(w, "Remove saved key");
+          auto* remove = control(w, "Remove saved key");
           if (!remove || !gtk_widget_get_visible(remove)) { edit.failed = true; break; }
           gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(remove), TRUE);
         }
@@ -425,13 +443,53 @@ int main(int argc, char** argv) {
     require(!preview_visible() && chat.current()->messages.size() == 1 &&
         chat.model_stats.at("fixture").estimated && !chat.model_stats.at("fixture").replies,
         "Failed to discard partial reply or account for cancelled generation");
-    chat.start(false);
+    edit(chat, "Keep this draft");
+    click(chat, "Retry");
     wait_for(preview_visible);
     std::ofstream(argv[2]).put('1');
     wait_for([&] { return !chat.cancellable; });
     require(contents(chat.transcript).ends_with("Assistant\nPartial reply completed\n\n") &&
         load_threads(chat.history_path).front().messages.back().text == "**Partial reply** completed" &&
         chat.model_stats.at("fixture").first_token_samples == 1, "Stream completion or timing failed");
+    auto finish = [&] { wait_for([&] { return !chat.cancellable; }); };
+    click(chat, "Regenerate");
+    finish();
+    require(chat.current()->versions.empty() && chat.current()->messages.back().text == "**Partial reply** completed",
+        "Failed regeneration replaced the answer");
+    click(chat, "Retry");
+    finish();
+    require(chat.current()->messages.back().text == "Version two", "Retry failed");
+    click(chat, "Previous version");
+    require(load_threads(chat.history_path).front().messages.back().text == "**Partial reply** completed",
+        "Version selection did not persist");
+    click(chat, "Next version");
+    chat.start(false, false, "Edited question");
+    finish();
+    require(chat.current()->messages.front().text == "Streaming check" &&
+        chat.current()->messages.back().text == "Version two" &&
+        chat.current()->retry_prompt == "Edited question", "Failed edit changed the selected turn");
+    g_idle_add(+[](gpointer) -> gboolean {
+      auto* windows = gtk_window_list_toplevels();
+      for (auto* item = windows; item; item = item->next) {
+        if (!GTK_IS_DIALOG(item->data)) continue;
+        if (auto* editor = control(GTK_WIDGET(item->data), "Edit question")) {
+          gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), "Edited question", -1);
+          gtk_dialog_response(GTK_DIALOG(item->data), GTK_RESPONSE_OK);
+        }
+      }
+      g_list_free(windows);
+      return G_SOURCE_REMOVE;
+    }, nullptr);
+    click(chat, "Retry edit…");
+    finish();
+    auto reloaded = load_threads(chat.history_path).front();
+    require(reloaded.messages.front().text == "Edited question" && reloaded.messages.back().text == "Edited reply" &&
+        reloaded.versions.at(1).selected == 2 && contents(chat.input) == "Keep this draft", "Edit or draft lost");
+    click(chat, "Previous version");
+    chat.start(false);
+    finish();
+    require(chat.current()->messages.back().text == "Follow-up" && control(chat.transcript, "View versions"),
+        "Wrong follow-up context or lost history");
     gtk_widget_destroy(chat.window);
     while (g_main_context_iteration(nullptr, FALSE)) {}
     g_object_unref(chat.app);

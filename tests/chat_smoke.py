@@ -210,6 +210,7 @@ try:
     first_id = threads()[0]['id']
     if server:
         assert threads()[0]['messages'][1]['content'] == markdown_reply
+        time.sleep(.4)  # Let GTK lay out inline controls and scroll to the reply.
         run('import', '-window', window, str(root / 'markdown.png'))
     if args.tools:
         tools_used = threads()[0]['messages'][1]['tools']

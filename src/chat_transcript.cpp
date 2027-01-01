@@ -6,6 +6,32 @@
 namespace midnight::chat {
 namespace {
 constexpr std::size_t max_history_spans = 8192;
+GtkWidget* code_header(const std::string& language, std::string_view code) {
+  auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_set_margin_start(row, 12);
+  auto* label = gtk_label_new(language.c_str());
+  gtk_style_context_add_class(gtk_widget_get_style_context(label), GTK_STYLE_CLASS_DIM_LABEL);
+  gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
+  auto* copy = gtk_button_new_with_label("Copy code");
+  gtk_button_set_relief(GTK_BUTTON(copy), GTK_RELIEF_NONE);
+  gtk_box_pack_start(GTK_BOX(row), copy, FALSE, FALSE, 0);
+  g_object_set_data_full(G_OBJECT(copy), "code", g_strndup(code.data(), code.size()), g_free);
+  g_signal_connect(copy, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer) {
+    auto* text = static_cast<const char*>(g_object_get_data(G_OBJECT(button), "code"));
+    gtk_clipboard_set_text(gtk_widget_get_clipboard(GTK_WIDGET(button), GDK_SELECTION_CLIPBOARD), text, -1);
+    gtk_button_set_label(button, "Copied ✓");
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+    g_timeout_add_full(G_PRIORITY_DEFAULT, 1500, +[](gpointer data) -> gboolean {
+      if (gtk_widget_get_parent(GTK_WIDGET(data))) {
+        gtk_button_set_label(GTK_BUTTON(data), "Copy code");
+        gtk_widget_set_sensitive(GTK_WIDGET(data), TRUE);
+      }
+      return G_SOURCE_REMOVE;
+    }, g_object_ref(button), g_object_unref);
+  }), nullptr);
+  return row;
+}
+
 // A popup can outlive the current transcript. Own its clipboard text.
 void copy_item(GtkMenuShell* menu, const char* label, const std::string& text) {
   auto* item = gtk_menu_item_new_with_label(label);
@@ -20,6 +46,7 @@ void copy_item(GtkMenuShell* menu, const char* label, const std::string& text) {
 }
 
 void Transcript::init(GtkTextView* view) {
+  this->view = view;
   buffer = gtk_text_view_get_buffer(view);
   gtk_text_buffer_create_tag(buffer, "strong", "weight", PANGO_WEIGHT_BOLD, nullptr);
   gtk_text_buffer_create_tag(buffer, "emphasis", "style", PANGO_STYLE_ITALIC, nullptr);
@@ -50,7 +77,10 @@ void Transcript::apply(TextSpan span, int base) {
     actions.push_back(std::move(span));
 }
 
-void Transcript::render(const Thread* thread, bool formatted) {
+void Transcript::render(const Thread* thread, bool formatted, const Controls& controls) {
+  struct InlineWidget { int offset; GtkWidget* widget; bool header; };
+  std::vector<InlineWidget> widgets;
+  std::size_t headers = 0;
   markdown = formatted;
   replies.clear();
   actions.clear();
@@ -91,6 +121,12 @@ void Transcript::render(const Thread* thread, bool formatted) {
         auto reply = format_reply(m.text);
         for (auto& span : reply.spans) {
           if (styles.size() >= max_history_spans) break;
+          if (!span.language.empty() && headers < 128 && thread->messages.size() - i <= 128) {
+            const char* code = g_utf8_offset_to_pointer(reply.text.c_str(), span.begin);
+            const char* end = g_utf8_offset_to_pointer(code, span.end - span.begin);
+            widgets.push_back({pos + span.begin, code_header(span.language, {code, static_cast<std::size_t>(end - code)}), true});
+            ++headers;
+          }
           span.begin += pos;
           span.end += pos;
           styles.push_back(std::move(span));
@@ -98,13 +134,45 @@ void Transcript::render(const Thread* thread, bool formatted) {
         append(reply.text);
       } else append(m.text);
       if (assistant) replies.push_back({begin, pos, i});
+      if (controls && thread->messages.size() - i <= 128) {
+        if (auto* row = controls(i)) widgets.push_back({pos + 1, row, false});
+      }
       append("\n\n");
     }
   }
   gtk_text_buffer_set_text(buffer, text.c_str(), text.size());
-  for (auto& span : styles) apply(std::move(span), 0);
+  // Child anchors occupy a Unicode character in GTK, but do not appear
+  // in copied text. Translate original offsets once for all tags and actions.
+  std::vector<int> inserted;
+  for (const auto& item : widgets) {
+    GtkTextIter at;
+    gtk_text_buffer_get_iter_at_offset(buffer, &at, item.offset + inserted.size());
+    auto* anchor = gtk_text_buffer_create_child_anchor(buffer, &at);
+    inserted.push_back(item.offset);
+    if (item.header) {
+      gtk_text_buffer_insert(buffer, &at, "\n", 1);
+      inserted.push_back(item.offset);
+    }
+    // GTK can position offscreen anchors before measuring their children.
+    // Give the row a real allocation before the first scroll.
+    gtk_widget_show_all(item.widget);
+    GtkRequisition size;
+    gtk_widget_get_preferred_size(item.widget, nullptr, &size);
+    GtkAllocation allocation{0, 0, size.width, size.height};
+    gtk_widget_size_allocate(item.widget, &allocation);
+    gtk_text_view_add_child_at_anchor(view, item.widget, anchor);
+  }
+  const auto adjust = [&](int& begin, int& end) {
+    begin += std::upper_bound(inserted.begin(), inserted.end(), begin) - inserted.begin();
+    end += std::lower_bound(inserted.begin(), inserted.end(), end) - inserted.begin();
+  };
+  for (auto& reply : replies) adjust(reply.begin, reply.end);
+  for (auto& span : styles) {
+    adjust(span.begin, span.end);
+    apply(std::move(span), 0);
+  }
   history_actions = actions.size();
-  preview_start = pos;
+  preview_start = gtk_text_buffer_get_char_count(buffer);
   next_update = 0;
   pending_format = false;
 }

@@ -189,6 +189,16 @@ struct Renderer {
         if (value.ends_with('\n')) value.remove_suffix(1);
         add(value);
         span(begin, "code");
+        if (offset > begin && type == CMARK_NODE_CODE_BLOCK) {
+          const auto* info = cmark_node_get_fence_info(node);
+          const View hint = info ? trim(info) : View{};
+          const auto language = hint.substr(0, hint.find_first_of(" \t"));
+          const bool valid = !language.empty() && language.size() <= 24 &&
+              std::all_of(language.begin(), language.end(), [](unsigned char c) {
+                return g_ascii_isalnum(c) || c == '-' || c == '+' || c == '#' || c == '_' || c == '.';
+              });
+          out.spans.back().language = valid ? std::string(language) : "Code";
+        }
         break;
       }
       case CMARK_NODE_HTML_INLINE: add(cmark_node_get_literal(node)); break;

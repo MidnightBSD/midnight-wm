@@ -28,6 +28,24 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
             self.do_GET()
             return
         assert body['stream']
+        prompts = [m['content'] for m in body['messages'] if m['role'] != 'system']
+        requests.append(prompts)
+        if len(requests) in (3, 5):
+            self.send_error(500)
+            return
+        if len(requests) >= 4:
+            expected, reply = {
+                4: (['Streaming check'], 'Version two'),
+                6: (['Edited question'], 'Edited reply'),
+                7: (['Streaming check', 'Version two', 'Keep this draft'], 'Follow-up'),
+            }[len(requests)]
+            assert prompts == expected, prompts
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            data = json.dumps({'choices': [{'delta': {'content': reply}}]})
+            self.wfile.write(f'data: {data}\n\ndata: [DONE]\n\n'.encode())
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -42,6 +60,7 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
 
 
 with tempfile.TemporaryDirectory(prefix="midnight-chat-lifecycle-") as temporary:
+    requests = []
     root = Path(temporary)
     environment = os.environ.copy()
     for key in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID", "SSH_AUTH_SOCK", "SSH_AGENT_PID"):

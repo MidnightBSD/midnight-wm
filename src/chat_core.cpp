@@ -970,6 +970,63 @@ void save_server_profiles(const std::filesystem::path& path, const ServerProfile
   }
   b.end_array(); b.end(); write(path, b.finish());
 }
+void Thread::prepare_replacement(const std::string& prompt) {
+  if (!can_regenerate() || !has_message_text(prompt) || prompt.size() > max_message_bytes)
+    fail("Choose a completed turn in the active context and enter a valid question.");
+  auto& history = versions[messages.size() - 1];
+  if (history.others.size() >= max_versions - 1) fail("This turn has reached the 32-version limit.");
+  history.others.insert(history.others.begin() + history.selected,
+      Alternative{messages[messages.size() - 2].text, std::move(messages.back())});
+  history.selected = history.others.size();
+  messages.pop_back();
+  messages.back().text = prompt;
+  retry_prompt.clear();
+}
+void Thread::select_version(std::size_t position) {
+  if (!can_regenerate()) fail("Cannot switch versions outside the active turn.");
+  auto& history = versions.at(messages.size() - 1);
+  if (position > history.others.size()) fail("Invalid reply version.");
+  while (history.selected != position) {
+    const bool forward = position > history.selected;
+    auto& alt = history.others.at(forward ? history.selected : history.selected - 1);
+    std::swap(messages[messages.size() - 2].text, alt.prompt);
+    std::swap(messages.back(), alt.answer);
+    if (forward) ++history.selected;
+    else --history.selected;
+  }
+  retry_prompt.clear();
+}
+namespace {
+Message saved_message(JsonObject* m, std::string_view expected) {
+  Message message{string(m, "role"), string(m, "content")};
+  if (message.role != expected || message.text.size() > max_message_bytes)
+    fail("Invalid conversation message");
+  if (json_object_has_member(m, "tools")) {
+    auto* calls = array(member(m, "tools"));
+    if (message.role != "assistant" || json_array_get_length(calls) > 64) fail("Invalid saved tool history.");
+    for (guint k = 0; k < json_array_get_length(calls); ++k) {
+      auto* call = object(json_array_get_element(calls, k));
+      ToolUse tool{string(call, "id"), string(call, "name"), string(call, "arguments"), string(call, "result")};
+      if (tool.id.empty() || tool.id.size() > 128 || tool.name.size() > 64 || tool.arguments.size() > max_tool_arguments_bytes || tool.result.size() > max_tool_result_bytes)
+        fail("Invalid saved tool metadata.");
+      message.tools.push_back(std::move(tool));
+    }
+  }
+  return message;
+}
+void write_message(Builder& b, const Message& m) {
+  b.text("role", m.role); b.text("content", bounded(m.text, max_message_bytes));
+  if (!m.tools.empty()) {
+    b.key("tools"); b.begin_array();
+    for (const auto& tool : m.tools) {
+      b.begin(); b.text("id", tool.id); b.text("name", tool.name);
+      b.text("arguments", bounded(tool.arguments, max_tool_arguments_bytes));
+      b.text("result", bounded(tool.result, max_tool_result_bytes, "\n[Tool output truncated for storage.]")); b.end();
+    }
+    b.end_array();
+  }
+}
+}
 std::vector<Thread> load_threads(const std::filesystem::path& path) {
   const auto data = read(path);
   if (data.empty()) return {};
@@ -996,21 +1053,20 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
     if (json_array_get_length(messages) > max_thread_messages) fail("Too many messages");
     for (guint j = 0; j < json_array_get_length(messages); ++j) {
       auto* m = object(json_array_get_element(messages, j));
-      Message message{string(m, "role"), string(m, "content")};
-      if (message.role != (j % 2 ? "assistant" : "user") || message.text.size() > max_message_bytes)
-        fail("Invalid conversation message");
-      if (json_object_has_member(m, "tools")) {
-        auto* calls = array(member(m, "tools"));
-        if (message.role != "assistant" || json_array_get_length(calls) > 64) fail("Invalid saved tool history.");
-        for (guint k = 0; k < json_array_get_length(calls); ++k) {
-          auto* call = object(json_array_get_element(calls, k));
-          ToolUse tool{string(call, "id"), string(call, "name"), string(call, "arguments"), string(call, "result")};
-          if (tool.id.empty() || tool.id.size() > 128 || tool.name.size() > 64 || tool.arguments.size() > max_tool_arguments_bytes || tool.result.size() > max_tool_result_bytes)
-            fail("Invalid saved tool metadata.");
-          message.tools.push_back(std::move(tool));
+      t.messages.push_back(saved_message(m, j % 2 ? "assistant" : "user"));
+      if (json_object_has_member(m, "alternatives")) {
+        auto* list = array(member(m, "alternatives"));
+        const auto count = json_array_get_length(list);
+        if (!(j % 2) || !count || count >= max_versions) fail("Invalid reply history.");
+        auto& versions = t.versions[j];
+        versions.selected = number(m, "selected_version", 0, count);
+        for (guint k = 0; k < count; ++k) {
+          auto* entry = object(json_array_get_element(list, k));
+          auto prompt = string(entry, "prompt");
+          if (!has_message_text(prompt) || prompt.size() > max_message_bytes) fail("Invalid saved prompt.");
+          versions.others.push_back({std::move(prompt), saved_message(entry, "assistant")});
         }
       }
-      t.messages.push_back(std::move(message));
     }
     if (t.compacted > t.messages.size() || t.compacted % 2 || t.summary_start > t.compacted || t.summary_start % 2)
       fail("Invalid summary position");
@@ -1034,14 +1090,21 @@ void save_threads(const std::filesystem::path& path, const std::vector<Thread>& 
     if (!t.summary_model.empty()) b.text("summary_model", bounded(t.summary_model, 256));
     if (t.summary_context > 0) b.integer("summary_context", static_cast<std::size_t>(std::min(t.summary_context, 131072)));
     b.key("messages"); b.begin_array();
-    for (const auto& m : t.messages) {
-      b.begin(); b.text("role", m.role); b.text("content", bounded(m.text, max_message_bytes));
-      if (!m.tools.empty()) {
-        b.key("tools"); b.begin_array();
-        for (const auto& tool : m.tools) {
-          b.begin(); b.text("id", tool.id); b.text("name", tool.name);
-          b.text("arguments", bounded(tool.arguments, max_tool_arguments_bytes));
-          b.text("result", bounded(tool.result, max_tool_result_bytes, "\n[Tool output truncated for storage.]")); b.end();
+    for (std::size_t i = 0; i < t.messages.size(); ++i) {
+      b.begin();
+      write_message(b, t.messages[i]);
+      if (const auto it = t.versions.find(i); it != t.versions.end()) {
+        const auto& versions = it->second;
+        if (!(i % 2) || versions.others.empty() || versions.others.size() >= max_versions ||
+            versions.selected > versions.others.size()) fail("Invalid reply history.");
+        b.integer("selected_version", versions.selected);
+        b.key("alternatives"); b.begin_array();
+        for (const auto& alt : versions.others) {
+          if (alt.answer.role != "assistant" || alt.prompt.size() > max_message_bytes || !has_message_text(alt.prompt))
+            fail("Invalid reply version.");
+          b.begin(); b.text("prompt", alt.prompt);
+          write_message(b, alt.answer);
+          b.end();
         }
         b.end_array();
       }

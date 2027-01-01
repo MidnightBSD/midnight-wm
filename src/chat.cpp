@@ -62,7 +62,7 @@ struct Job {
   DailyBudget daily;
   ContextInfo context;
   std::vector<std::string> models;
-  std::string error;
+  std::string error, replacement;
   std::mutex preview_mutex;
   std::string pending;
   bool reset_preview{};
@@ -94,6 +94,7 @@ struct Chat {
   std::vector<Thread> threads;
   std::string selected, active, preview;
   Transcript display;
+  std::vector<GtkWidget*> turn_rows;
   GtkWidget* markdown{};
   int popup_offset{-1};
   std::unordered_map<std::string, std::string> drafts;
@@ -190,6 +191,7 @@ struct Chat {
     if (!window) return;
     gtk_widget_set_visible(tls_warning, settings.ignore_tls_errors);
     const bool busy = cancellable != nullptr;
+    for (auto* row : turn_rows) gtk_widget_set_sensitive(row, !busy && history_ok && settings_ok);
     gtk_widget_set_sensitive(server, settings_ok && !busy);
     gtk_widget_set_sensitive(add_server, settings_ok && !busy && profiles.servers.size() < max_servers);
     gtk_widget_set_sensitive(remove_server, settings_ok && !busy && profiles.servers.size() > 1);
@@ -234,14 +236,21 @@ struct Chat {
     const bool keep = preserve_scroll && !follow_transcript && transcript_scroll;
     const double position = keep ? gtk_adjustment_get_value(transcript_scroll) : 0;
     auto* t = current();
-    display.render(t, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(markdown)));
+    turn_rows.clear();
+    display.render(t, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(markdown)),
+        [&](std::size_t index) { return turn_buttons(*t, index); });
     if (t && t->id == active) display.update_preview(preview, preview);
     auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
     GtkTextIter end; gtk_text_buffer_get_end_iter(buffer, &end);
     gtk_text_buffer_place_cursor(buffer, &end);
     follow_transcript = !keep;
     if (keep) gtk_adjustment_set_value(transcript_scroll, position);
-    else scroll_transcript_to_end();
+    else {
+      scroll_transcript_to_end();
+      // Revalidate the final line after GTK lays out the embedded buttons.
+      gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(transcript), gtk_text_buffer_get_insert(buffer),
+          0, TRUE, 0, 1);
+    }
     sensitivity();
   }
   // The buffer's new height arrives through later adjustment "changed"
@@ -387,10 +396,138 @@ struct Chat {
     if (!t || selected == active || !confirm("Start fresh context in this conversation? Earlier messages remain visible but will no longer be sent to the model.")) return;
     const auto old = *t; t->summary.clear(); t->summary_start = 0; t->summary_model.clear(); t->summary_context = 0;
     t->compacted = t->messages.size() - t->messages.size() % 2;
+    t->retry_prompt.clear();
     if (!t->temporary && !persist()) *t = old;
     render();
   }
-  void start(bool listing, bool compacting = false) {
+  void change_version(std::size_t position) {
+    auto* t = current();
+    if (!t || cancellable || !t->can_regenerate()) return;
+    const auto old = *t;
+    t->select_version(position);
+    if (!t->temporary && !persist()) { *t = old; return; }
+    render();
+    message("Selected version will be used in follow-up messages.");
+  }
+  void edit_question() {
+    auto* t = current();
+    if (!t || cancellable || !t->can_regenerate()) return;
+    const auto id = t->id;
+    auto* dialog = gtk_dialog_new_with_buttons("Edit and resend", GTK_WINDOW(window),
+        GTK_DIALOG_MODAL, "_Cancel", GTK_RESPONSE_CANCEL, "_Resend", GTK_RESPONSE_OK, nullptr);
+    auto* editor = gtk_text_view_new();
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(editor), GTK_WRAP_WORD_CHAR);
+    accessible(editor, "Edit question");
+    const auto& prompt = t->retry_prompt.empty() ? t->messages[t->messages.size() - 2].text : t->retry_prompt;
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor)), prompt.c_str(), -1);
+    auto* area = scroll(editor);
+    gtk_widget_set_size_request(area, 460, 160);
+    gtk_container_set_border_width(GTK_CONTAINER(area), 10);
+    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), area);
+    gtk_widget_show_all(area);
+    gtk_widget_grab_focus(editor);
+    std::string replacement;
+    while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
+      auto text = contents(editor);
+      if (text.size() <= max_message_bytes && has_message_text(text)) {
+        replacement = std::move(text);
+        break;
+      }
+      error_dialog("Enter a nonblank question of at most 256 KiB.");
+    }
+    gtk_widget_destroy(dialog);
+    if (window && selected == id && !replacement.empty()) start(false, false, replacement);
+  }
+  // Once later turns depend on a response, review earlier versions without
+  // changing the context or invalidating an existing summary.
+  void view_versions(std::size_t index) {
+    const auto* t = current();
+    if (!t || cancellable) return;
+    const auto& versions = t->versions.at(index);
+    auto position = versions.selected;
+    auto* dialog = gtk_dialog_new_with_buttons("Response history", GTK_WINDOW(window), GTK_DIALOG_MODAL,
+        "_Previous", 1, "_Next", 2, "_Close", GTK_RESPONSE_CLOSE, nullptr);
+    auto* view = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+    auto* area = scroll(view);
+    gtk_widget_set_size_request(area, 520, 320);
+    gtk_container_set_border_width(GTK_CONTAINER(area), 10);
+    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))), area);
+    gtk_widget_show_all(area);
+    for (;;) {
+      const auto* other = position == versions.selected ? nullptr :
+          &versions.others.at(position < versions.selected ? position : position - 1);
+      const auto& prompt = other ? other->prompt : t->messages[index - 1].text;
+      const auto& answer = other ? other->answer : t->messages[index];
+      std::string text = "Version " + std::to_string(position + 1) + " / " +
+          std::to_string(versions.others.size() + 1) + (other ? "" : " (selected)") + "\n\nYou\n" + prompt;
+      for (const auto& tool : answer.tools) text += "\n\nTool: " + tool.name + "\n" + tool.arguments + "\n" + tool.result;
+      text += "\n\nAssistant\n" + answer.text;
+      gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), text.c_str(), -1);
+      gtk_dialog_set_response_sensitive(GTK_DIALOG(dialog), 1, position > 0);
+      gtk_dialog_set_response_sensitive(GTK_DIALOG(dialog), 2, position < versions.others.size());
+      const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+      if (response == 1 && position) --position;
+      else if (response == 2 && position < versions.others.size()) ++position;
+      else break;
+    }
+    gtk_widget_destroy(dialog);
+  }
+  GtkWidget* turn_buttons(Thread& t, std::size_t index) {
+    const bool last = index + 1 == t.messages.size();
+    const bool pending = t.messages[index].role == "user";
+    const auto history = t.versions.find(index);
+    const bool editable = last && t.can_regenerate();
+    if (!(last && pending) && !editable && history == t.versions.end()) return nullptr;
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    turn_rows.push_back(row);
+    const auto action = [&](const char* label, std::function<void()> fn) {
+      auto* b = gtk_button_new_with_label(label);
+      gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+      gtk_box_pack_start(GTK_BOX(row), b, FALSE, FALSE, 0);
+      using Action = std::function<void()>;
+      g_object_set_data_full(G_OBJECT(b), "turn-action", new Action(std::move(fn)),
+          +[](gpointer p) { delete static_cast<Action*>(p); });
+      g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkWidget* w, gpointer p) {
+        auto& self = *static_cast<Chat*>(p);
+        if (self.cancellable) return;
+        // The action can replace the transcript, destroying its own button.
+        auto fn = *static_cast<Action*>(g_object_get_data(G_OBJECT(w), "turn-action"));
+        try { fn(); }
+        catch (const std::exception& e) { self.error_dialog(e.what()); }
+      }), this);
+      return b;
+    };
+    if (!editable && !pending) {
+      action("View versions", [this, index] { view_versions(index); });
+      return row;
+    }
+    if (history != t.versions.end()) {
+      const auto pos = history->second.selected, count = history->second.others.size() + 1;
+      auto* prev = action("‹", [this, pos] { if (pos) change_version(pos - 1); });
+      accessible(prev, "Previous version");
+      gtk_widget_set_sensitive(prev, pos > 0);
+      const auto label = std::to_string(pos + 1) + " / " + std::to_string(count);
+      gtk_box_pack_start(GTK_BOX(row), gtk_label_new(label.c_str()), FALSE, FALSE, 0);
+      auto* next = action("›", [this, pos] { change_version(pos + 1); });
+      accessible(next, "Next version");
+      gtk_widget_set_sensitive(next, pos + 1 < count);
+    }
+    const bool retry_edit = editable && !t.retry_prompt.empty() && t.retry_prompt != t.messages[index - 1].text;
+    if (pending || (!t.retry_prompt.empty() && !retry_edit)) {
+      action("Retry", [this] {
+        const auto* t = current();
+        start(false, false, t->retry_prompt.empty() ? t->messages.back().text : t->retry_prompt);
+      });
+    }
+    if (editable) {
+      action("Regenerate", [this, index] { start(false, false, current()->messages[index - 1].text); });
+      action(retry_edit ? "Retry edit…" : "Edit and resend", [this] { edit_question(); });
+    }
+    return row;
+  }
+  void start(bool listing, bool compacting = false, std::string resend = {}) {
     if (cancellable || !settings_ok || (!listing && !history_ok)) return;
     try {
       auto next = edited_profiles(); save_server_profiles(settings_path, next);
@@ -406,34 +543,44 @@ struct Chat {
       job->thread = *t; active = t->id;
     } else if (!listing) {
       auto* t = current(); if (!t) return;
-      const auto text = contents(input);
+      const bool explicit_retry = !resend.empty();
+      const auto text = explicit_retry ? resend : contents(input);
       const bool pending = t->messages.size() % 2 != 0;
-      // Only a completely empty editor retries the previous unanswered turn.
+      // Explicit Retry leaves any draft in the editor alone.
       if (text.empty() && !pending) return;
       if (text.size() > max_message_bytes) { message("Message exceeds 256 KiB. Shorten it before sending."); return; }
       if (!has_message_text(text.empty() ? t->messages.back().text : text)) {
         message("Message cannot be blank."); return;
       }
-      if (!pending && t->messages.size() >= max_thread_messages) {
+      if (!pending && !explicit_retry && t->messages.size() >= max_thread_messages) {
         message("Conversation message limit reached. Start a new conversation."); return;
       }
       if (settings.model.empty()) { message("Choose a model or refresh the model list first."); return; }
       if (!approve_send(*t, false)) return;
-      const auto old = *t;
-      // Retry keeps the last unanswered turn; editing replaces it without adding duplicate user turns.
-      if (!text.empty()) {
-        if (pending) t->messages.back().text = text;
-        else t->messages.push_back({"user", text});
-        if (t->messages.size() == 1) {
-          auto* title = g_utf8_substring(text.c_str(), 0, std::min<glong>(60, g_utf8_strlen(text.c_str(), -1)));
-          t->title = title; g_free(title);
-          std::replace(t->title.begin(), t->title.end(), '\n', ' ');
+      if (explicit_retry && !pending) {
+        // Leave the selected answer and any unsent draft intact until success.
+        job->thread = *t;
+        job->thread.prepare_replacement(text);
+        job->replacement = text;
+        active = t->id;
+      } else {
+        const auto old = *t;
+        t->retry_prompt.clear();
+        // Retry keeps the last unanswered turn; editing replaces it without adding duplicate user turns.
+        if (!text.empty()) {
+          if (pending) t->messages.back().text = text;
+          else t->messages.push_back({"user", text});
+          if (t->messages.size() == 1) {
+            auto* title = g_utf8_substring(text.c_str(), 0, std::min<glong>(60, g_utf8_strlen(text.c_str(), -1)));
+            t->title = title; g_free(title);
+            std::replace(t->title.begin(), t->title.end(), '\n', ' ');
+          }
         }
+        if (!t->temporary && !persist()) { *t = old; return; }
+        job->thread = *t; active = t->id;
+        if (!explicit_retry) gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(input)), "", -1);
+        rebuild();
       }
-      if (!t->temporary && !persist()) { *t = old; return; }
-      job->thread = *t; active = t->id;
-      gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(input)), "", -1);
-      rebuild();
     }
     cancellable = g_cancellable_new(); timed_out = false; sensitivity();
     if (!listing && !compacting && job->settings.streaming) {
@@ -460,6 +607,11 @@ struct Chat {
       const bool visible = self.active == self.selected;
       if (cancelled || !job->error.empty()) self.clear_preview();
       else self.preview.clear();
+      const bool failed_replacement = (cancelled || !job->error.empty()) && !job->replacement.empty();
+      if (failed_replacement) {
+        for (auto& thread : self.threads)
+          if (thread.id == self.active) thread.retry_prompt = job->replacement;
+      }
       g_clear_object(&self.cancellable); self.active.clear();
       if (self.window) {
         if (job->context.requests) {
@@ -467,7 +619,10 @@ struct Chat {
               !job->compacting && !cancelled && job->error.empty());
           self.refresh_stats();
         }
-        if (cancelled) self.message(self.timed_out ? "Request timed out after " + std::to_string(job->settings.request_timeout) + " seconds. Increase the request timeout in Settings or retry." : job->compacting ? "Compaction stopped. Earlier context and the transcript are preserved." : "Stopped. The unanswered message is available; Send / Retry tries again.");
+        if (failed_replacement && visible) self.render(true);
+        if (failed_replacement && cancelled)
+          self.message(self.timed_out ? "Request timed out. Previous answer kept." : "Stopped. Previous answer kept.");
+        else if (cancelled) self.message(self.timed_out ? "Request timed out after " + std::to_string(job->settings.request_timeout) + " seconds. Increase the request timeout in Settings or retry." : job->compacting ? "Compaction stopped. Earlier context and the transcript are preserved." : "Stopped. The unanswered message is available; Send / Retry tries again.");
         else if (!job->error.empty()) self.message(job->error + " The conversation has been preserved.");
         else if (job->listing) {
           gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(self.model));
@@ -477,7 +632,7 @@ struct Chat {
         } else {
           auto it = std::find_if(self.threads.begin(), self.threads.end(), [&](const auto& t) { return t.id == job->thread.id; });
           const bool summarized = it != self.threads.end() && job->thread.compacted > it->compacted;
-          if (it != self.threads.end()) *it = std::move(job->thread);
+          if (it != self.threads.end()) std::swap(*it, job->thread);
           if ((it != self.threads.end() && it->temporary) || self.persist()) {
             std::string summary = job->compacting ? "Context compacted."
                 : summarized ? "Reply received; older context compacted." : "Reply received.";
@@ -510,6 +665,9 @@ struct Chat {
             }
             self.message(summary + " Context: " + std::to_string(job->context.used) + " of " + std::to_string(job->context.tokens) + ", " +
                 job->context.source + "; " + job->context.tokenizer + ".");
+          } else if (!job->replacement.empty() && it != self.threads.end()) {
+            std::swap(*it, job->thread);
+            it->retry_prompt = job->replacement;
           }
           if (visible) self.render(true);
         }
