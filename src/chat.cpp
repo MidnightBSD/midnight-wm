@@ -291,11 +291,15 @@ struct Chat {
       auto* t = current(); if (!t) return;
       const auto text = contents(input);
       const bool pending = t->messages.size() % 2 != 0;
+      // Only a completely empty editor retries the previous unanswered turn.
       if (text.empty() && !pending) return;
+      if (text.size() > max_message_bytes) { message("Message exceeds 256 KiB. Shorten it before sending."); return; }
+      if (!has_message_text(text.empty() ? t->messages.back().text : text)) {
+        message("Message cannot be blank."); return;
+      }
       if (!pending && t->messages.size() >= max_thread_messages) {
         message("Conversation message limit reached. Start a new conversation."); return;
       }
-      if (text.size() > 256 * 1024) { message("Message exceeds 256 KiB. Shorten it before sending."); return; }
       if (settings.model.empty()) { message("Choose a model or refresh the model list first."); return; }
       const auto old = *t;
       // Retry keeps the last unanswered turn; editing replaces it without adding duplicate user turns.

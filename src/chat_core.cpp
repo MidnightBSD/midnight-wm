@@ -288,6 +288,17 @@ Message request(const Settings& s, const std::vector<Message>& messages, int tok
   return answer;
 }
 }
+bool has_message_text(std::string_view text) {
+  // Inspect UTF-8 without trimming indentation or changing the sent text.
+  while (!text.empty()) {
+    const auto c = g_utf8_get_char_validated(text.data(), text.size());
+    if (c == static_cast<gunichar>(-1) || c == static_cast<gunichar>(-2)) return false;
+    if (!g_unichar_isspace(c) && !g_unichar_iscntrl(c) && !g_unichar_iszerowidth(c) &&
+        c != 0x2800) return true; // Braille Pattern Blank
+    text.remove_prefix(g_utf8_next_char(text.data()) - text.data());
+  }
+  return false;
+}
 std::string endpoint(const Settings& s) {
   GError* error = nullptr;
   GUri* uri = g_uri_parse(s.url.c_str(), G_URI_FLAGS_NONE, &error);
@@ -810,6 +821,7 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
   if (configured.model.empty()) fail("Set the model name in Settings first.");
   if (t.messages.empty() || t.messages.back().role != "user" || t.compacted > t.messages.size() || t.compacted % 2)
     fail("No pending user message.");
+  if (!has_message_text(t.messages.back().text)) fail("Message cannot be blank.");
   if (t.messages.size() >= max_thread_messages)
     fail("Conversation message limit reached (100000). Start a new conversation.");
   const auto r = runtime(configured, t, cancel, info);

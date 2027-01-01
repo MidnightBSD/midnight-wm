@@ -24,6 +24,19 @@ int main(int argc, char** argv) {
     Settings s; s.url = argv[1]; s.port = std::stoi(argv[2]); s.model = argc > 4 ? argv[4] : "fixture";
     const std::filesystem::path root(argv[3]);
     auto* cancel = g_cancellable_new();
+    if (argc == 4) {
+      auto blank = s;
+      blank.url.insert(blank.url.rfind("/v1"), "/blank");
+      for (const char* text : {"", " \t\n\r\v\f", "\u0085\u00a0\u2003\u2028\u3000", "\u200b\u200d\ufeff\u2800"}) {
+        Thread pending;
+        pending.messages.push_back({"user", text});
+        require(!has_message_text(text), "Blank message accepted");
+        rejects([&] { complete(blank, pending, cancel); });
+      }
+      Thread formatted;
+      formatted.messages.push_back({"user", "  \t海\n  "});
+      complete(s, formatted, cancel);
+    }
     const auto available = models(s, cancel);
     require(std::find(available.begin(), available.end(), s.model) != available.end(), "Model missing from discovery");
     std::cout << "Discovered " << available.size() << " models; selected " << s.model << std::endl;
