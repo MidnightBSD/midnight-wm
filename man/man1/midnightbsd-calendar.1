@@ -27,6 +27,27 @@ directives referencing system calendars in
 Days with scheduled events are marked on the monthly calendar.
 Select a date to view its events, add or edit personal reminders,
 or toggle included system calendars.
+Editing a multi-line reminder changes its first line and preserves the
+tab-indented continuation lines.
+Deleting the reminder removes its continuations.
+Dates the viewer does not calculate, such as
+.Sy Paskha ,
+are retained for
+.Xr calendar 1 .
+.Pp
+The editor writes private files with mode 0600.
+Reload before saving if another program has changed the file.
+Only regular files of at most 2 MiB and 65536 lines are opened.
+Symbolic links to files are skipped.
+Relative includes are searched under the opened file's directory,
+.Pa /usr/local/share/calendar ,
+and
+.Pa /usr/share/calendar .
+Absolute includes and parent-directory traversal are ignored.
+The viewer follows up to eight levels and 256 include directives,
+with a combined limit of 8 MiB and 65536 included lines.
+It shows the first 512 events per day and previews up to 4096 bytes
+of each description.
 .Pp
 Options:
 .Bl -tag -width Ds

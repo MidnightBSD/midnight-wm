@@ -41,7 +41,7 @@ struct CalendarApp {
 
   void fail(const std::string& message) {
     auto* dialog = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_MODAL,
-        GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", message.c_str());
+        GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "%s", midnight::sanitize_display_text(message).c_str());
     gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
   }
@@ -58,10 +58,11 @@ struct CalendarApp {
 
   void update_day_events() {
     const auto date = selected_date();
-    auto* gdate = g_date_new_dmy(static_cast<GDateDay>(date.day),
-                                 static_cast<GDateMonth>(date.month),
-                                 static_cast<GDateYear>(date.year));
-    if (gdate) {
+    const auto day = static_cast<GDateDay>(date.day);
+    const auto month = static_cast<GDateMonth>(date.month);
+    const auto year = static_cast<GDateYear>(date.year);
+    if (g_date_valid_dmy(day, month, year)) {
+      auto* gdate = g_date_new_dmy(day, month, year);
       char buf[128]{};
       g_date_strftime(buf, sizeof(buf), "%A, %B %e, %Y", gdate);
       g_date_free(gdate);
@@ -76,6 +77,13 @@ struct CalendarApp {
     g_list_free(children);
 
     day_entries = store.entries_for_date(date);
+    if (day_entries.size() > 512) {
+      day_entries.resize(512);
+      auto* notice = gtk_label_new("Showing the first 512 events.");
+      gtk_list_box_insert(GTK_LIST_BOX(event_list), notice, -1);
+      auto* row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(event_list), 0);
+      g_object_set_data(G_OBJECT(row), "entry-index", GINT_TO_POINTER(-1));
+    }
     if (day_entries.empty()) {
       auto* empty = gtk_label_new("No events for this date.");
       gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
@@ -92,7 +100,9 @@ struct CalendarApp {
         gtk_widget_set_margin_start(box, 8);
         gtk_widget_set_margin_end(box, 8);
 
-        auto* desc = gtk_label_new(midnight::sanitize_display_text(e.description).c_str());
+        auto preview = midnight::sanitize_display_text(std::string_view(e.description).substr(0, 4096));
+        if (e.description.size() > 4096) preview += "…";
+        auto* desc = gtk_label_new(preview.c_str());
         gtk_label_set_xalign(GTK_LABEL(desc), 0.0f);
         gtk_label_set_line_wrap(GTK_LABEL(desc), TRUE);
 
@@ -130,19 +140,27 @@ struct CalendarApp {
   }
 
   void reload_file(const std::filesystem::path& path) {
-    file_path = path;
-    if (auto res = store.load(file_path); !res) {
+    if (auto res = store.load(path); !res) {
       fail("Could not load calendar file:\n" + res.error());
       return;
     }
+    file_path = store.user_file();
     update_month_marks();
     update_day_events();
-    const std::string msg = "File: " + file_path.string() + " (" +
+    const std::string msg = "File: " + midnight::sanitize_display_text(file_path.string()) + " (" +
         std::to_string(store.all_entries().size()) + " entries loaded)";
     gtk_label_set_text(GTK_LABEL(status_label), msg.c_str());
   }
 
   void prompt_event_dialog(const midnight::CalendarEntry* existing) {
+    std::string first;
+    if (existing) {
+      first = existing->description.substr(0, existing->description.find('\n'));
+      if (first.size() > 65534 || midnight::sanitize_display_text(first) != first) {
+        fail("Edit this description in a text editor to preserve its original bytes.");
+        return;
+      }
+    }
     auto* dialog = gtk_dialog_new_with_buttons(
         existing ? "Edit Calendar Event" : "Add Calendar Event",
         GTK_WINDOW(window), GTK_DIALOG_MODAL,
@@ -165,10 +183,12 @@ struct CalendarApp {
 
     auto* desc_entry = gtk_entry_new();
     gtk_entry_set_width_chars(GTK_ENTRY(desc_entry), 40);
-    if (existing) gtk_entry_set_text(GTK_ENTRY(desc_entry), existing->description.c_str());
+    if (existing) gtk_entry_set_text(GTK_ENTRY(desc_entry), first.c_str());
     gtk_entry_set_placeholder_text(GTK_ENTRY(desc_entry), "Event description");
 
-    auto* hint = gtk_label_new("Examples: 12/25, 05/MonLast, */01, Easter");
+    auto* hint = gtk_label_new(existing && !existing->continuations.empty()
+        ? "Editing the first line. Continuation lines will be preserved."
+        : "Examples: 12/25, 05/MonLast, */01, Easter");
     gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
 
     auto add_row = [&](int r, const char* lbl, GtkWidget* w) {
@@ -190,21 +210,23 @@ struct CalendarApp {
     gtk_widget_destroy(dialog);
     if (resp != GTK_RESPONSE_ACCEPT) return;
 
+    auto edited = store;
     auto res = existing
-        ? store.update_entry(existing->line_index, spec, desc)
-        : store.add_entry(spec, desc);
+        ? edited.update_entry(existing->line_index, spec, desc)
+        : edited.add_entry(spec, desc);
     if (!res) {
       fail(res.error());
       return;
     }
-    if (auto saved = store.save(); !saved) {
+    if (auto saved = edited.save(); !saved) {
       fail(saved.error());
       return;
     }
+    store = std::move(edited);
     update_month_marks();
     update_day_events();
     gtk_label_set_text(GTK_LABEL(status_label),
-        (std::string("Saved to ") + file_path.string()).c_str());
+        (std::string("Saved to ") + midnight::sanitize_display_text(file_path.string())).c_str());
   }
 
   void prompt_system_calendars() {
@@ -229,7 +251,7 @@ struct CalendarApp {
 
     std::vector<std::pair<std::string, GtkWidget*>> checks;
     for (const auto& name : available) {
-      auto* chk = gtk_check_button_new_with_label(name.c_str());
+      auto* chk = gtk_check_button_new_with_label(midnight::sanitize_display_text(name).c_str());
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chk), store.has_include(name));
       gtk_box_pack_start(GTK_BOX(box), chk, FALSE, FALSE, 0);
       checks.emplace_back(name, chk);
@@ -238,22 +260,31 @@ struct CalendarApp {
 
     const int resp = gtk_dialog_run(GTK_DIALOG(dialog));
     if (resp == GTK_RESPONSE_ACCEPT) {
+      auto edited = store;
+      bool changed = false;
       for (const auto& [name, chk] : checks) {
         const bool enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chk));
         if (enabled != store.has_include(name)) {
-          if (auto r = store.set_include(name, enabled); !r) {
+          changed = true;
+          if (auto r = edited.set_include(name, enabled); !r) {
             fail(r.error());
-            break;
+            gtk_widget_destroy(dialog);
+            return;
           }
         }
       }
-      if (auto saved = store.save(); !saved) {
+      if (!changed) {
+        gtk_widget_destroy(dialog);
+        return;
+      }
+      if (auto saved = edited.save(); !saved) {
         fail(saved.error());
       } else {
+        store = std::move(edited);
         update_month_marks();
         update_day_events();
         gtk_label_set_text(GTK_LABEL(status_label),
-            (std::string("Updated includes in ") + file_path.string()).c_str());
+            (std::string("Updated includes in ") + midnight::sanitize_display_text(file_path.string())).c_str());
       }
     }
     gtk_widget_destroy(dialog);
@@ -394,18 +425,20 @@ struct CalendarApp {
       if (idx < 0 || static_cast<std::size_t>(idx) >= self->day_entries.size()) return;
       const auto& entry = self->day_entries[static_cast<std::size_t>(idx)];
       if (!entry.editable) return;
-      if (auto r = self->store.remove_entry(entry.line_index); !r) {
+      auto edited = self->store;
+      if (auto r = edited.remove_entry(entry.line_index); !r) {
         self->fail(r.error());
         return;
       }
-      if (auto saved = self->store.save(); !saved) {
+      if (auto saved = edited.save(); !saved) {
         self->fail(saved.error());
         return;
       }
+      self->store = std::move(edited);
       self->update_month_marks();
       self->update_day_events();
       gtk_label_set_text(GTK_LABEL(self->status_label),
-          (std::string("Deleted event from ") + self->file_path.string()).c_str());
+          (std::string("Deleted event from ") + midnight::sanitize_display_text(self->file_path.string())).c_str());
     }), this);
 
     if (file_path.empty()) file_path = midnight::CalendarStore::default_user_calendar_path();
