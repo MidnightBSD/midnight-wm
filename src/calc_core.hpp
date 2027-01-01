@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 
+#include <cstddef>
 #include <expected>
 #include <string>
 #include <string_view>
 
 namespace midnight {
+
+inline constexpr std::size_t calc_expression_bytes = 4096;
+inline constexpr std::size_t calc_max_depth = 64;
 
 enum class AngleMode { degrees, radians };
 

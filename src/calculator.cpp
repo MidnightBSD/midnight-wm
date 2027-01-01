@@ -5,14 +5,17 @@
 
 #include <gtk/gtk.h>
 
+#include <cmath>
+#include <cstring>
 #include <string>
-#include <vector>
 
 #ifndef MIDNIGHT_WM_VERSION
 #define MIDNIGHT_WM_VERSION "dev"
 #endif
 
 namespace {
+
+constexpr int history_limit = 100;
 
 struct Calculator {
   midnight::CalcState state;
@@ -92,7 +95,10 @@ struct Calculator {
     gtk_widget_set_margin_end(label, 6);
     gtk_container_add(GTK_CONTAINER(row), label);
     g_object_set_data_full(G_OBJECT(row), "expr", g_strdup(expr.c_str()), g_free);
-    gtk_list_box_prepend(GTK_LIST_BOX(history_list), row);
+    auto* history = GTK_LIST_BOX(history_list);
+    gtk_list_box_prepend(history, row);
+    if (auto* oldest = gtk_list_box_get_row_at_index(history, history_limit))
+      gtk_widget_destroy(GTK_WIDGET(oldest));
     gtk_widget_show_all(row);
   }
 
@@ -123,6 +129,9 @@ struct Calculator {
     }
     if (expr.front() == '-') {
       gtk_entry_set_text(GTK_ENTRY(entry), expr.substr(1).c_str());
+    } else if (expr.size() + 3 > midnight::calc_expression_bytes) {
+      gtk_label_set_text(GTK_LABEL(status_label), "Expression too long");
+      return;
     } else {
       gtk_entry_set_text(GTK_ENTRY(entry), ("-(" + expr + ")").c_str());
     }
@@ -142,7 +151,13 @@ struct Calculator {
       }
       val = *res;
     }
-    state.memory += sign * val;
+    const double next = state.memory + sign * val;
+    if (!std::isfinite(next)) {
+      gtk_label_set_text(GTK_LABEL(status_label), "Memory value out of range");
+      return;
+    }
+    state.memory = next;
+    gtk_label_set_text(GTK_LABEL(status_label), "");
     state.has_memory = true;
     update_memory_indicator();
   }
@@ -240,6 +255,17 @@ struct Calculator {
     gtk_box_pack_start(GTK_BOX(root), display_frame, FALSE, FALSE, 0);
 
     entry = gtk_entry_new();
+    // GtkEntry's max-length would silently accept a prefix of a pasted calculation.
+    g_signal_connect(entry, "insert-text", G_CALLBACK(+[](GtkEditable* editable, const gchar* text,
+                                                          gint length, gint*, gpointer data) {
+      const auto bytes = length < 0 ? std::strlen(text) : static_cast<std::size_t>(length);
+      const auto used = std::strlen(gtk_entry_get_text(GTK_ENTRY(editable)));
+      if (used + bytes > midnight::calc_expression_bytes) {
+        g_signal_stop_emission_by_name(editable, "insert-text");
+        auto* self = static_cast<Calculator*>(data);
+        gtk_label_set_text(GTK_LABEL(self->status_label), "Expression too long");
+      }
+    }), this);
     gtk_entry_set_alignment(GTK_ENTRY(entry), 1.0f);
     gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Enter expression, e.g. sin(45) + sqrt(2)");
     g_signal_connect(entry, "activate", G_CALLBACK(+[](GtkEntry*, gpointer data) {
