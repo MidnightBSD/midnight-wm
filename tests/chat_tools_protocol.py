@@ -107,9 +107,9 @@ try:
     repeat_end = next(i for i, row in enumerate(seen) if row[0] == 'chat' and row[1]['model'] == 'fixture-confirm')
     assert sum(row[0] == 'search' for row in seen[repeat_start:repeat_end]) == 1
     assert all(row[1] is None and row[2] is None for row in seen if row[0] == 'search')
-    # fixture-confirm runs allowed (one search) then declined (none); the final
-    # fixture-repeat pass has no local tool, so it searches once without asking.
-    assert sum(row[0] == 'search' for row in seen[repeat_end:]) == 2, 'declined search must not reach the provider'
+    # One approved search and two searches after reset (before and after
+    # compaction). The declined and unavailable cases must never reach search.
+    assert sum(row[0] == 'search' for row in seen[repeat_end:]) == 3, 'declined search must not reach the provider'
     schemas = next(row[1]['tools'] for row in seen if row[0] == 'chat' and 'tools' in row[1])
     assert {tool['function']['name'] for tool in schemas} in (
         {'file_search', 'system_information', 'mport_search', 'mport_count', 'web_search'},

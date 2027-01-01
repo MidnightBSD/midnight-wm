@@ -584,6 +584,7 @@ void summarize(const Runtime& r, Thread& t, std::size_t target, GCancellable* ca
     if (t.compacted + 2 >= complete_end &&
         (force || cost(r, build_context(r, t)) <= context_budget(r))) break;
     const auto end = t.compacted + 2;
+    if (t.summary.empty()) t.summary_start = t.compacted;
     fold(r, t, "User: " + message_text(t.messages[t.compacted]) +
         "\nAssistant: " + message_text(t.messages[t.compacted + 1]) + "\n", cancel);
     t.compacted = end;
@@ -739,6 +740,10 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
     if (!g_uuid_string_is_valid(t.id.c_str()) || t.title.size() > max_title_bytes || t.summary.size() > max_summary_bytes ||
         std::any_of(result.begin(), result.end(), [&](const auto& prev) { return prev.id == t.id; })) fail("Invalid conversation metadata");
     t.compacted = number(o, "compacted", 0, max_thread_messages);
+    // Older summaries have no reset boundary. Include all prior tool traces
+    // for confirmation in that case.
+    if (json_object_has_member(o, "summary_start"))
+      t.summary_start = number(o, "summary_start", 0, max_thread_messages);
     if (json_object_has_member(o, "summary_model")) t.summary_model = string(o, "summary_model");
     if (json_object_has_member(o, "summary_context")) t.summary_context = number(o, "summary_context", 0, 131072);
     if (t.summary_model.size() > 256) fail("Invalid conversation metadata");
@@ -762,7 +767,8 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
       }
       t.messages.push_back(std::move(message));
     }
-    if (t.compacted > t.messages.size() || t.compacted % 2) fail("Invalid summary position");
+    if (t.compacted > t.messages.size() || t.compacted % 2 || t.summary_start > t.compacted || t.summary_start % 2)
+      fail("Invalid summary position");
     result.push_back(std::move(t));
   }
   return result;
@@ -778,6 +784,7 @@ void save_threads(const std::filesystem::path& path, const std::vector<Thread>& 
   for (const auto& t : threads) {
     b.begin(); b.text("id", t.id); b.text("title", bounded(t.title, max_title_bytes));
     b.text("summary", bounded(t.summary, max_summary_bytes)); b.integer("compacted", t.compacted);
+    if (!t.summary.empty() && t.summary_start) b.integer("summary_start", t.summary_start);
     if (!t.summary_model.empty()) b.text("summary_model", bounded(t.summary_model, 256));
     if (t.summary_context > 0) b.integer("summary_context", static_cast<std::size_t>(std::min(t.summary_context, 131072)));
     b.key("messages"); b.begin_array();
@@ -815,7 +822,14 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
     summarize(r, t, target, cancel, false, progress);
   auto messages = build_context(r, t);
   Message final{"assistant", ""};
-  bool local_ran = false;
+  // Compaction retains the original tool traces. A reset clears the summary
+  // and excludes all messages before the reset from the active context.
+  if (t.summary_start > t.compacted || t.summary_start % 2) fail("Invalid summary position");
+  const auto first = t.messages.begin() + (t.summary.empty() ? t.compacted : t.summary_start);
+  bool has_local_results = std::any_of(first, t.messages.end(), [](const Message& message) {
+    return std::any_of(message.tools.begin(), message.tools.end(),
+        [](const ToolUse& tool) { return tool.name != "web_search"; });
+  });
   int total_input_tokens = 0, total_output_tokens = 0;
   double total_elapsed = 0.0, reported_tps = 0.0;
   for (unsigned round = 0; ; ++round) {
@@ -850,13 +864,14 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
         }
         if (previous != final.tools.end())
           tool.result = "Repeated search skipped. Use the existing result from tool call " + previous->id + " above. Refine the query only if needed, or answer from the available evidence and explain what remains unresolved.";
-        else if (tool.name == "web_search" && local_ran && confirm && s.web_search &&
-            !confirm(string(object(Document(tool.arguments).root()), "query")))
-          tool.result = "Web search declined by the user because it followed local tool results in this reply. Answer from the available evidence and explain what remains unresolved.";
+        else if (tool.name == "web_search" && has_local_results && s.web_search &&
+            (!confirm || !confirm(string(object(Document(tool.arguments).root()), "query"))))
+          tool.result = confirm ? "Web search declined by the user. Answer from the available evidence."
+                                : "Web search skipped because confirmation is unavailable. Answer from the available evidence.";
         else {
           tool.result = execute_tool(s, tool.name, tool.arguments, cancel);
           // Local results are now in the model's context; later web queries may carry them.
-          if (tool.name != "web_search") local_ran = true;
+          if (tool.name != "web_search") has_local_results = true;
         }
       }
       catch (const std::exception& error) { tool.result = std::string("Tool error: ") + error.what(); }

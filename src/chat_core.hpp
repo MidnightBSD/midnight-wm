@@ -76,6 +76,8 @@ struct Thread {
   std::string summary_model;
   int summary_context{};
   std::vector<Message> messages;
+  // First message included in the summary, excluding pre-reset history.
+  std::size_t summary_start{};
 };
 // Throw std::runtime_error on invalid input, storage, protocol or transport errors.
 std::string endpoint(const Settings& settings);
@@ -137,9 +139,8 @@ using Progress = std::function<void(std::size_t compacted, std::size_t total)>;
 Thread compact(const Settings& settings, Thread thread, GCancellable* cancel, ContextInfo* info = nullptr,
     const Progress& progress = {});
 // Runs off the GTK thread. Updates a copy, committing summaries only on success.
-// Asked from the worker thread before web_search runs after a local tool in the
-// same reply, because the query may carry local results to the search provider.
-// Return false to decline that search. Without a callback, searches proceed.
+// Ask on the worker thread when local tool results may be in the conversation
+// or its summary. A missing callback or a false response blocks that search.
 using WebSearchConfirm = std::function<bool(const std::string& query)>;
 Thread complete(const Settings& settings, Thread thread, GCancellable* cancel, ContextInfo* info = nullptr,
     const WebSearchConfirm& confirm = {}, const Progress& progress = {});

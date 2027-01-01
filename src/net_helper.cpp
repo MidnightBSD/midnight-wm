@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 
+#include "atomic_config.hpp"
 #include "network_config.hpp"
 
 #include <fcntl.h>
@@ -135,46 +136,6 @@ std::expected<void, std::string> enter_capsicum_read(int fd) {
   return {};
 }
 
-std::expected<void, std::string> write_atomic_file(const char* path, std::string_view content, mode_t mode) {
-  std::string tmpl = std::string(path) + ".XXXXXX";
-  std::vector<char> buf(tmpl.begin(), tmpl.end());
-  buf.push_back('\0');
-  const int fd = mkstemp(buf.data());
-  if (fd < 0) return std::unexpected(std::string("mkstemp failed: ") + std::strerror(errno));
-
-  auto cleanup = [&]() {
-    close(fd);
-    unlink(buf.data());
-  };
-
-  if (fchmod(fd, mode) != 0) {
-    const int err = errno;
-    cleanup();
-    return std::unexpected(std::string("fchmod failed: ") + std::strerror(err));
-  }
-
-  std::size_t written = 0;
-  while (written < content.size()) {
-    const ssize_t n = write(fd, content.data() + written, content.size() - written);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      const int err = errno;
-      cleanup();
-      return std::unexpected(std::string("write failed: ") + std::strerror(err));
-    }
-    written += static_cast<std::size_t>(n);
-  }
-  fsync(fd);
-  close(fd);
-
-  if (rename(buf.data(), path) != 0) {
-    const int err = errno;
-    unlink(buf.data());
-    return std::unexpected(std::string("rename failed: ") + std::strerror(err));
-  }
-  return {};
-}
-
 std::map<std::string, std::string> read_request() {
   std::map<std::string, std::string> kv;
   std::string line;
@@ -288,7 +249,7 @@ std::expected<void, std::string> handle_connect_wifi(const std::map<std::string,
   if (auto up = cfg->upsert_network({.ssid = *ssid, .psk = psk, .open = is_open, .hidden = is_hidden}); !up)
     return std::unexpected(up.error());
 
-  if (auto wr = write_atomic_file(kWpaSupplicantPath, cfg->serialize(), 0600); !wr)
+  if (auto wr = midnight::write_atomic_file(kWpaSupplicantPath, cfg->serialize(), 0600); !wr)
     return std::unexpected(wr.error());
 
   if (!parent.empty()) {
@@ -348,7 +309,7 @@ std::expected<void, std::string> handle_forget_wifi(const std::map<std::string, 
   if (!cfg) return std::unexpected(cfg.error());
 
   if (!cfg->remove_network(*ssid)) return {};
-  if (auto wr = write_atomic_file(kWpaSupplicantPath, cfg->serialize(), 0600); !wr)
+  if (auto wr = midnight::write_atomic_file(kWpaSupplicantPath, cfg->serialize(), 0600); !wr)
     return std::unexpected(wr.error());
 
   if (const auto iface_it = req.find("interface");
@@ -392,7 +353,7 @@ std::expected<void, std::string> handle_set_interface(const std::map<std::string
     }
     if (dns_it != req.end() && !dns_it->second.empty()) {
       const std::string resolv = "nameserver " + dns_it->second + "\n";
-      if (auto wr = write_atomic_file(kResolvConfPath, resolv, 0644); !wr) return wr;
+      if (auto wr = midnight::write_atomic_file(kResolvConfPath, resolv, 0644); !wr) return wr;
     }
   }
 
@@ -428,7 +389,7 @@ std::expected<void, std::string> handle_set_interface(const std::map<std::string
     }
     if (dhcp && dns_it != req.end() && !dns_it->second.empty()) {
       const std::string resolv = "nameserver " + dns_it->second + "\n";
-      if (auto wr = write_atomic_file(kResolvConfPath, resolv, 0644); !wr) return wr;
+      if (auto wr = midnight::write_atomic_file(kResolvConfPath, resolv, 0644); !wr) return wr;
     }
   } else {
     return std::unexpected("Invalid IPv6 mode");

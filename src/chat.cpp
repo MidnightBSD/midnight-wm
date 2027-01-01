@@ -233,7 +233,7 @@ struct Chat {
       int response = GTK_RESPONSE_CANCEL;
       if (a.self->window && !g_cancellable_is_cancelled(a.cancel)) {
         const std::string provider = a.job->settings.search_provider == "brave" ? "Brave Search" : "the configured SearXNG server";
-        const auto text = "The model wants to search the web after reading local tool results in this reply. The query may include file names or system details and will be sent to " + provider + ".\n\nQuery:\n" + a.query;
+        const auto text = "This conversation may contain local tool results. The query may include file names or system details and will be sent to " + provider + ".\n\nQuery:\n" + a.query;
         auto* d = gtk_message_dialog_new(GTK_WINDOW(a.self->window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", text.c_str());
         gtk_window_set_title(GTK_WINDOW(d), "Allow web search?");
         gtk_dialog_add_buttons(GTK_DIALOG(d), "_Decline", GTK_RESPONSE_CANCEL, "Allow a_ll this reply", GTK_RESPONSE_ACCEPT, "_Allow", GTK_RESPONSE_OK, nullptr);
@@ -270,7 +270,7 @@ struct Chat {
   void reset_context() {
     auto* t = current();
     if (!t || selected == active || !confirm("Start fresh context in this conversation? Earlier messages remain visible but will no longer be sent to the model.")) return;
-    const auto old = *t; t->summary.clear(); t->summary_model.clear(); t->summary_context = 0;
+    const auto old = *t; t->summary.clear(); t->summary_start = 0; t->summary_model.clear(); t->summary_context = 0;
     t->compacted = t->messages.size() - t->messages.size() % 2;
     if (!persist()) *t = old;
     render();
@@ -544,7 +544,7 @@ struct Chat {
     };
     auto* rounds = limit("Maximum tool rounds per reply", initial.tool_rounds, 7);
     auto* calls = limit("Maximum tool calls per reply", initial.tool_calls, 8);
-    auto* disclosure = gtk_label_new("Tools are optional and run as your user. Local results are sent to the configured chat server. Web queries go to the selected search provider; a web search that follows local tool results in the same reply asks for your confirmation first. API keys are saved in private local settings. Package searches do not install, remove, or update packages. Results and tool calls are saved with the conversation.");
+    auto* disclosure = gtk_label_new("Tools are optional and run as your user. Local results are sent to the configured chat server. Web queries go to the selected search provider. Chat asks first when the conversation or its summary may contain local tool results. API keys are saved in private local settings. Package searches do not install, remove, or update packages. Results and tool calls are saved with the conversation.");
     gtk_label_set_line_wrap(GTK_LABEL(disclosure), TRUE); gtk_label_set_max_width_chars(GTK_LABEL(disclosure), 58);
     gtk_grid_attach(GTK_GRID(tools), disclosure, 0, 9, 2, 1);
     gtk_widget_show_all(dialog);

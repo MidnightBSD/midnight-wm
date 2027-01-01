@@ -1,6 +1,6 @@
 .\" Copyright (c) 2026 Lucas Holt
 .\" SPDX-License-Identifier: BSD-2-Clause
-.Dd October 21, 2026
+.Dd December 31, 2026
 .Dt MIDNIGHTBSD-CHAT 1
 .Os
 .Sh NAME
@@ -77,8 +77,8 @@ Search text is literal, not a wildcard. Web search supports Brave
 with an API key, or a configured SearXNG JSON search URL.
 .Pp
 Local tool results are sent to the configured model server. Web queries go to
-the selected search provider. When a web search follows a local tool in the same
-reply, its query may carry local results, so a dialog shows the query and asks
+the selected search provider. When the conversation or its summary may contain
+local tool results, a dialog shows the query and asks
 to allow it, allow all further searches in that reply, or decline. Stop, the
 request deadline, and closing the window decline. A declined search is recorded
 in the transcript and the model is asked to answer from available results. Calls and result previews are saved in the
