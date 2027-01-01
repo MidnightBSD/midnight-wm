@@ -100,11 +100,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             assert body['stream_options'] == {'include_usage': True}
         else:
             assert 'stream_options' not in body
+        if model in ('fixture-json-usage', 'fixture-json-filtered'):
+            choices = [] if model.endswith('usage') else [{'finish_reason': 'content_filter'}]
+            self.respond(json.dumps({'choices': choices, 'usage': {'prompt_tokens': 120, 'completion_tokens': 30}}).encode())
+            return
         if model.startswith('fixture-stream'):
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             self.end_headers()
             try:
+                if model == 'fixture-stream-usage':
+                    self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\ndata: [DONE]\n\n')
+                    return
                 self.wfile.write(b': ping\r\n\r\ndata: {"choices":[{"delta":{"role":"assistant","content":null}}]}\r\n\r\n')
                 self.wfile.write(b'data: {"choices":\r\ndata: [{"delta":{"content":"Hi \xe6')
                 time.sleep(.03)
@@ -118,7 +125,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif model == 'fixture-stream-huge':
                     self.wfile.write(b'\ndata: {"choices":[{"delta":{"content":"' + b'x' * 262144 + b'"}}]}\n\n')
                 else:
-                    self.wfile.write(b'\ndata: {"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}\n\n')
+                    time.sleep(.25)  # Separate first text from completion.
+                    reason = 'content_filter' if model.endswith('filtered') else 'stop'
+                    chunk = {'choices': [{'delta': {'content': '!'}, 'finish_reason': reason}]}
+                    self.wfile.write(b'\ndata: ' + json.dumps(chunk).encode() + b'\n\n')
                     self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\n')
                 self.wfile.write(b'data: [DONE]\n\n')
             except (BrokenPipeError, ConnectionResetError):

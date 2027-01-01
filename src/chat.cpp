@@ -704,6 +704,7 @@ struct Chat {
     auto* key_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_box_pack_start(GTK_BOX(key_box), search_token, TRUE, TRUE, 0);
     auto* forget_key = gtk_check_button_new_with_label("Remove saved key");
+    gtk_widget_set_tooltip_text(forget_key, "Removing the key also turns off web search if Brave is selected.");
     gtk_box_pack_start(GTK_BOX(key_box), forget_key, FALSE, FALSE, 0);
     gtk_widget_set_no_show_all(forget_key, initial.search_token.empty());
     g_object_bind_property(forget_key, "active", search_token, "sensitive",
@@ -779,8 +780,12 @@ struct Chat {
         next.web_search = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(web));
         next.search_provider = gtk_combo_box_get_active_id(GTK_COMBO_BOX(provider));
         next.search_url = gtk_entry_get_text(GTK_ENTRY(search_url));
-        next.search_token = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(forget_key)) ? ""
-            : edited_secret(search_token, initial.search_token, "Brave API key");
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(forget_key))) {
+          next.search_token.clear();
+          if (next.search_provider == "brave") next.web_search = false;
+        } else {
+          next.search_token = edited_secret(search_token, initial.search_token, "Brave API key");
+        }
         if (next.ignore_tls_errors && !initial.ignore_tls_errors &&
             !confirm("Without certificate verification, an impersonator could receive messages and credentials. Continue anyway?", "Disable TLS verification?"))
           continue;

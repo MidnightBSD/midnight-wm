@@ -279,8 +279,8 @@ struct ReplyStream {
   void event() {
     Document doc(data);
     auto* root = object(doc.root());
-    if (present(root, "error")) fail("Server reported a chat stream error.");
     read_metrics(root, metrics);
+    if (present(root, "error")) fail("Server reported a chat stream error.");
     auto* choices = array(member(root, "choices"));
     if (!json_array_get_length(choices)) return; // Final usage-only chunk.
     if (json_array_get_length(choices) != 1 || !finish.empty()) fail("Unexpected streamed choice.");
@@ -329,6 +329,10 @@ struct ReplyStream {
       if (line.empty() && !data.empty()) {
         data.pop_back();
         if (data == "[DONE]") {
+          if (!started) fail("Server returned no choices.");
+          // Wait for the final usage event, but never commit a filtered
+          // fragment as an answer or run a tool from a filtered response.
+          if (finish == "content_filter") fail("The provider filtered this reply. No answer was saved.");
           if (!calls.empty() && finish != "tool_calls") fail("Incomplete streamed tool call.");
           if (finish == "tool_calls" && calls.empty()) fail("Missing streamed tool call.");
           if (!finish.empty() && finish != "stop" && finish != "length" && finish != "tool_calls")
@@ -436,40 +440,43 @@ Message request(const Runtime& r, const std::vector<Message>& messages, int allo
   const auto started = std::chrono::steady_clock::now();
   std::function<bool(std::string_view)> events;
   if (streaming) events = [&](std::string_view bytes) { return stream.feed(bytes); };
-  std::string response;
   try {
-    response = transport(s, "POST", endpoint(s), body, cancel, events);
+    const auto response = transport(s, "POST", endpoint(s), body, cancel, events);
+    metrics->elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    if (!stream.started) {
+      // Some compatible servers ignore stream=true and return ordinary JSON.
+      Document doc(response);
+      auto* root = object(doc.root());
+      read_metrics(root, *metrics);
+      auto* choices = array(member(root, "choices"));
+      if (json_array_get_length(choices) == 0) fail("Server returned no choices.");
+      auto* choice = object(json_array_get_element(choices, 0));
+      if (ReplyStream::present(choice, "finish_reason") && string(choice, "finish_reason") == "content_filter")
+        fail("The provider filtered this reply. No answer was saved.");
+      auto* message = object(member(choice, "message"));
+      if (ReplyStream::present(message, "content")) answer.text = string(message, "content");
+      if (ReplyStream::present(message, "tool_calls")) {
+        auto* calls = array(member(message, "tool_calls"));
+        if (json_array_get_length(calls) > 4 && !finish_tools) fail("Model requested more than four tools at once.");
+        for (guint i = 0; !finish_tools && i < json_array_get_length(calls); ++i) {
+          auto* call = object(json_array_get_element(calls, i));
+          auto* function = object(member(call, "function"));
+          stream.calls[i] = {{string(call, "id"), string(function, "name"), string(function, "arguments"), ""}, string(call, "type")};
+        }
+        if (metrics->output_tokens < 0) {
+          auto* raw = json_to_string(member(message, "tool_calls"), FALSE);
+          metrics->output_tokens = static_cast<int>(tokens(r, raw) + tokens(r, answer.text));
+          g_free(raw);
+        }
+      }
+    } else if (r.info && !answer.text.empty() && stream.calls.empty()) {
+      r.info->first_token_seconds = std::chrono::duration<double>(stream.first_token - started).count();
+    }
   } catch (...) {
-    // A cancelled or interrupted generation may still be billed.
+    // Providers can report billable usage even without a usable choice.
+    // Keep account() outside the guarded operation so a failed write never retries it.
     if (stream.started || metrics->input_tokens >= 0 || metrics->output_tokens >= 0) account();
     throw;
-  }
-  metrics->elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-  if (!stream.started) {
-    // Some compatible servers ignore stream=true and return ordinary JSON.
-    Document doc(response);
-    auto* root = object(doc.root());
-    read_metrics(root, *metrics);
-    auto* choices = array(member(root, "choices"));
-    if (json_array_get_length(choices) == 0) fail("Server returned no choices.");
-    auto* message = object(member(object(json_array_get_element(choices, 0)), "message"));
-    if (ReplyStream::present(message, "content")) answer.text = string(message, "content");
-    if (ReplyStream::present(message, "tool_calls")) {
-      auto* calls = array(member(message, "tool_calls"));
-      if (json_array_get_length(calls) > 4 && !finish_tools) fail("Model requested more than four tools at once.");
-      for (guint i = 0; !finish_tools && i < json_array_get_length(calls); ++i) {
-        auto* call = object(json_array_get_element(calls, i));
-        auto* function = object(member(call, "function"));
-        stream.calls[i] = {{string(call, "id"), string(function, "name"), string(function, "arguments"), ""}, string(call, "type")};
-      }
-      if (metrics->output_tokens < 0) {
-        auto* raw = json_to_string(member(message, "tool_calls"), FALSE);
-        metrics->output_tokens = static_cast<int>(tokens(r, raw) + tokens(r, answer.text));
-        g_free(raw);
-      }
-    }
-  } else if (r.info && !answer.text.empty() && stream.calls.empty()) {
-    r.info->first_token_seconds = std::chrono::duration<double>(stream.first_token - started).count();
   }
   account();
   if (g_cancellable_is_cancelled(cancel)) fail("Request cancelled.");

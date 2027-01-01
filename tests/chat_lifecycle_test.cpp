@@ -29,13 +29,14 @@ void answer(int response = GTK_RESPONSE_OK) {
     return answered ? G_SOURCE_REMOVE : G_SOURCE_CONTINUE;
   }, GINT_TO_POINTER(response));
 }
-GtkWidget* brave_entry(GtkWidget* widget) {
-  if (GTK_IS_ENTRY(widget) && !g_strcmp0(atk_object_get_name(gtk_widget_get_accessible(widget)), "Brave API key"))
+GtkWidget* brave_control(GtkWidget* widget, const char* name) {
+  if ((GTK_IS_ENTRY(widget) || GTK_IS_CHECK_BUTTON(widget)) &&
+      !g_strcmp0(atk_object_get_name(gtk_widget_get_accessible(widget)), name))
     return widget;
   if (!GTK_IS_CONTAINER(widget)) return nullptr;
   auto* children = gtk_container_get_children(GTK_CONTAINER(widget));
   GtkWidget* result = nullptr;
-  for (auto* item = children; item && !result; item = item->next) result = brave_entry(GTK_WIDGET(item->data));
+  for (auto* item = children; item && !result; item = item->next) result = brave_control(GTK_WIDGET(item->data), name);
   g_list_free(children);
   return result;
 }
@@ -53,12 +54,17 @@ void save_brave_key(Chat& chat, const char* key) {
       } else if (edit.failed) {
         gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_CANCEL);
       } else if (!edit.submitted) {
-        auto* field = brave_entry(w);
+        auto* field = brave_control(w, "Brave API key");
         if (!field || *gtk_entry_get_text(GTK_ENTRY(field))) {
           edit.failed = true;
           break;
         }
-        gtk_entry_set_text(GTK_ENTRY(field), edit.key);
+        if (edit.key) gtk_entry_set_text(GTK_ENTRY(field), edit.key);
+        else {
+          auto* remove = brave_control(w, "Remove saved key");
+          if (!remove || !gtk_widget_get_visible(remove)) { edit.failed = true; break; }
+          gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(remove), TRUE);
+        }
         edit.submitted = true;
         gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_OK);
       } else continue;
@@ -152,6 +158,16 @@ int main(int argc, char** argv) {
     require(persisted.servers.at(1).settings.search_token == "brave-key_123==" &&
         persisted.servers.at(1).settings.token == "second-secret" &&
         persisted.servers.front().settings.search_token.empty(), "Search key corrupted or copied across profiles");
+    for (const std::string provider : {"brave", "searxng"}) {
+      chat.settings.search_provider = provider;
+      chat.settings.search_url = "http://localhost:8080/search";
+      chat.settings.search_token = "saved-key";
+      chat.settings.web_search = true;
+      save_brave_key(chat, nullptr);
+      const auto settings = load_server_profiles(chat.settings_path).servers.at(1).settings;
+      require(settings.search_token.empty() && settings.web_search == (provider == "searxng") &&
+          settings.token == "second-secret", "Removing Brave key changed the wrong settings");
+    }
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(chat.model), "second-only-model");
     chat.switch_server(first_server);
     require(chat.selected == conversation && contents(chat.input) == "Unsent server-switch draft" &&

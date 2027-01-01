@@ -67,7 +67,8 @@ In **Settings**, enter a base URL (normally `http://localhost/v1`) and port:
 scheme default. Authentication is off by default; enable it for an optional
 bearer token. Leave a saved token or Brave API key blank to keep it, or enter a
 replacement. To remove a bearer token, disable authentication and save. For
-Brave, select **Remove saved key** in Tools and save. **Refresh models** fills the editable model dropdown from
+Brave, select **Remove saved key** in Tools and save. This turns off web search
+if Brave is selected. **Refresh models** fills the editable model dropdown from
 `/v1/models`. Select a downloaded chat model, or type its name when discovery
 is unavailable. The protocol follows the [Ollama compatibility API](https://docs.ollama.com/api/openai-compatibility)
 and [llama.cpp server API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
