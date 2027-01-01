@@ -221,6 +221,12 @@ int main(int argc, char** argv) {
       return true;
     };
     const auto deny = [&](const ToolUse& tool, bool local) { allow(tool, local); return false; };
+    for (const auto* name : {"fixture-tool-drop", "fixture-tool-truncated"}) {
+      auto incomplete = s;
+      incomplete.model = name;
+      rejects([&] { complete(incomplete, pending, cancel, nullptr, deny); });
+      require(asked.empty(), "Incomplete streamed call reached approval");
+    }
     auto allowed = complete(s, pending, cancel, nullptr, allow);
     require(asked == std::vector<std::string>{"system_information", "web_search:local"} &&
         allowed.messages.back().tools.at(1).result.find("https://example.org/") != std::string::npos &&

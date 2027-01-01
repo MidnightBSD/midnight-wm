@@ -22,6 +22,36 @@ std::string contents(GtkWidget* view) {
   std::string result(text); g_free(text); return result;
 }
 void accessible(GtkWidget* w, const char* name) { atk_object_set_name(gtk_widget_get_accessible(w), name); }
+// Saved credentials stay out of GTK's editable buffer. Only a replacement
+// entered in this dialog can change them, unless explicitly removed.
+void setup_secret(GtkWidget* widget, bool saved) {
+  auto* field = GTK_ENTRY(widget);
+  gtk_entry_set_visibility(field, FALSE);
+  gtk_entry_set_input_purpose(field, GTK_INPUT_PURPOSE_PASSWORD);
+  gtk_entry_set_placeholder_text(field, saved ? "Saved — leave blank to keep" : "Enter API key");
+}
+std::string edited_secret(GtkWidget* widget, const std::string& saved, const std::string& label) {
+  const char* first = gtk_entry_get_text(GTK_ENTRY(widget));
+  if (!*first) return saved;
+  // GtkEntry provides UTF-8. Discard clipboard padding only at the edges.
+  // Never join separate lines or silently remove characters inside a key.
+  const auto padding = [](gunichar c) {
+    return g_unichar_isspace(c) || c == 0x200b || c == 0xfeff || c == 0x2060;
+  };
+  while (*first && padding(g_utf8_get_char(first))) first = g_utf8_next_char(first);
+  const char* end = first;
+  for (auto* p = first; *p; p = g_utf8_next_char(p))
+    if (!padding(g_utf8_get_char(p))) end = g_utf8_next_char(p);
+  std::string value(first, end);
+  if (value.empty()) throw std::runtime_error(label + " contains only whitespace. Paste the key or clear the field.");
+  if (value.find_first_not_of('*') == std::string::npos ||
+      value.find("•") != std::string::npos || value.find("●") != std::string::npos)
+    throw std::runtime_error(label + " appears masked. Paste the actual key or leave the field blank to keep the saved key.");
+  for (unsigned char c : value)
+    if (c < 33 || c > 126)
+      throw std::runtime_error(label + " contains a space, line break or non-ASCII character. Copy just the key on one line.");
+  return value;
+}
 struct Chat;
 struct Job {
   Chat* owner{};
@@ -32,6 +62,15 @@ struct Job {
   ContextInfo context;
   std::vector<std::string> models;
   std::string error;
+  std::mutex preview_mutex;
+  std::string pending;
+  bool reset_preview{};
+  guint preview_timer{};
+  void queue_text(std::string_view text) {
+    std::lock_guard lock(preview_mutex);
+    if (text.empty()) { reset_preview = true; pending.clear(); }
+    else pending += text;
+  }
 };
 struct Chat {
   GtkApplication* app{};
@@ -52,7 +91,7 @@ struct Chat {
   GtkAdjustment* transcript_scroll{};
   bool follow_transcript{}, scrolling_transcript{};
   std::vector<Thread> threads;
-  std::string selected, active;
+  std::string selected, active, preview;
   std::unordered_map<std::string, std::string> drafts;
   guint deadline{};
   bool timed_out{};
@@ -160,7 +199,44 @@ struct Chat {
     gtk_widget_set_sensitive(compact_button, history_ok && !busy && current() &&
         current()->messages.size() >= current()->compacted + 4);
   }
-  void render() {
+  // The worker only touches the job queue. One GTK timer drains it in
+  // batches and is removed before the job is released.
+  void flush_preview(Job& job) {
+    std::string text;
+    bool reset;
+    {
+      std::lock_guard lock(job.preview_mutex);
+      text.swap(job.pending);
+      reset = job.reset_preview;
+      job.reset_preview = false;
+    }
+    if (reset) clear_preview();
+    if (text.empty()) return;
+    if (selected == active) {
+      auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
+      GtkTextIter end;
+      gtk_text_buffer_get_end_iter(buffer, &end);
+      if (preview.empty()) gtk_text_buffer_insert(buffer, &end, "Assistant\n", -1);
+      gtk_text_buffer_insert(buffer, &end, text.data(), text.size());
+      scroll_transcript_to_end();
+    }
+    if (preview.empty()) message("Receiving reply…");
+    preview += text;
+  }
+  void clear_preview() {
+    if (window && selected == active && !preview.empty()) {
+      auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
+      GtkTextIter first, end;
+      gtk_text_buffer_get_iter_at_offset(buffer, &first, preview_start);
+      gtk_text_buffer_get_end_iter(buffer, &end);
+      gtk_text_buffer_delete(buffer, &first, &end);
+    }
+    preview.clear();
+  }
+  int preview_start{};
+  void render(bool preserve_scroll = false) {
+    const bool keep = preserve_scroll && !follow_transcript && transcript_scroll;
+    const double position = keep ? gtk_adjustment_get_value(transcript_scroll) : 0;
     auto* t = current(); std::string text;
     if (t) {
       if (t->compacted) text = t->summary_model.empty() ? "[Earlier context summarized or reset; full transcript retained below.]\n\n"
@@ -175,10 +251,14 @@ struct Chat {
     if (t && t->temporary)
       text.insert(0, "Temporary chat • No local transcript. Servers may retain requests.\n\n");
     auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
+    preview_start = g_utf8_strlen(text.c_str(), text.size());
+    if (t && t->id == active && !preview.empty()) text += "Assistant\n" + preview;
     gtk_text_buffer_set_text(buffer, text.c_str(), text.size());
     GtkTextIter end; gtk_text_buffer_get_end_iter(buffer, &end);
     gtk_text_buffer_place_cursor(buffer, &end);
-    follow_transcript = true; scroll_transcript_to_end();
+    follow_transcript = !keep;
+    if (keep) gtk_adjustment_set_value(transcript_scroll, position);
+    else scroll_transcript_to_end();
     sensitivity();
   }
   // The buffer's new height arrives through later adjustment "changed"
@@ -373,6 +453,14 @@ struct Chat {
       rebuild();
     }
     cancellable = g_cancellable_new(); timed_out = false; sensitivity();
+    if (!listing && !compacting && job->settings.streaming) {
+      job->preview_timer = g_timeout_add(40, +[](gpointer data) -> gboolean {
+        auto& job = *static_cast<Job*>(data);
+        auto& self = *job.owner;
+        if (self.window && !g_cancellable_is_cancelled(self.cancellable)) self.flush_preview(job);
+        return G_SOURCE_CONTINUE;
+      }, job.get());
+    }
     deadline = g_timeout_add_seconds(settings.request_timeout, +[](gpointer p) -> gboolean {
       auto& s = *static_cast<Chat*>(p); s.deadline = 0; s.timed_out = true;
       g_cancellable_cancel(s.cancellable); return G_SOURCE_REMOVE;
@@ -385,6 +473,10 @@ struct Chat {
       auto* job = static_cast<Job*>(g_task_get_task_data(G_TASK(result)));
       const bool cancelled = g_cancellable_is_cancelled(self.cancellable);
       if (self.deadline) { g_source_remove(self.deadline); self.deadline = 0; }
+      if (job->preview_timer) g_source_remove(job->preview_timer);
+      const bool visible = self.active == self.selected;
+      if (cancelled || !job->error.empty()) self.clear_preview();
+      else self.preview.clear();
       g_clear_object(&self.cancellable); self.active.clear();
       if (self.window) {
         if (job->context.requests) {
@@ -424,6 +516,11 @@ struct Chat {
                 std::snprintf(rate, sizeof(rate), "%.1f tok/s", job->context.tokens_per_second);
                 summary += rate;
               }
+              if (job->context.first_token_seconds > 0) {
+                char delay[48];
+                std::snprintf(delay, sizeof(delay), ", first token %.2f s", job->context.first_token_seconds);
+                summary += delay;
+              }
               if (job->context.estimated) summary += ", estimated tokens";
               if (job->context.priced) summary += ", est. " + usd(job->context.cost_usd);
               summary += ")";
@@ -431,7 +528,7 @@ struct Chat {
             self.message(summary + " Context: " + std::to_string(job->context.used) + " of " + std::to_string(job->context.tokens) + ", " +
                 job->context.source + "; " + job->context.tokenizer + ".");
           }
-          self.render();
+          if (visible) self.render(true);
         }
         self.sensitivity();
       }
@@ -449,7 +546,7 @@ struct Chat {
         else job.thread = complete(job.settings, std::move(job.thread), cancel, &job.context,
             [&job, cancel](const ToolUse& tool, bool local) {
               return job.owner->confirm_tool(job, cancel, tool, local);
-            }, progress, &job.daily);
+            }, progress, &job.daily, [&job](std::string_view text) { job.queue_text(text); });
       } catch (const std::exception& e) { job.error = e.what(); }
       g_task_return_boolean(task, TRUE);
     });
@@ -513,7 +610,10 @@ struct Chat {
       gtk_entry_set_text(GTK_ENTRY(w->port), std::to_string(preset->port).c_str());
       gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(w->auth), preset->authenticate);
     }), &preset_widgets);
-    auto* token = entry("_Token", initial.token, 5); gtk_entry_set_visibility(GTK_ENTRY(token), FALSE);
+    auto* token = entry("_Token", "", 5);
+    setup_secret(token, !initial.token.empty());
+    g_object_bind_property(auth, "active", token, "sensitive", G_BINDING_SYNC_CREATE);
+    gtk_widget_set_tooltip_text(auth, "Turning off authentication and saving removes the saved bearer token.");
     auto* tls_ca = gtk_entry_new();
     gtk_entry_set_text(GTK_ENTRY(tls_ca), initial.tls_ca_file.c_str());
     gtk_entry_set_width_chars(GTK_ENTRY(tls_ca), 28);
@@ -562,9 +662,12 @@ struct Chat {
     auto* reply = entry("Maximum _reply tokens", std::to_string(initial.reply), 9);
     auto* timeout = entry("Request _deadline (seconds)", std::to_string(initial.request_timeout), 10);
     accessible(timeout, "Request timeout (seconds)");
+    auto* streaming = gtk_check_button_new_with_mnemonic("Stream replies as they arri_ve");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(streaming), initial.streaming);
+    gtk_grid_attach(GTK_GRID(grid), streaming, 0, 11, 2, 1);
     auto* note = gtk_label_new("Context is a fallback and cap; reported smaller limits apply automatically.\nOlder turns compact before the budget is full. Estimates are conservative.\nTokens are saved in a private file; HTTP sends them without encryption.");
     gtk_label_set_line_wrap(GTK_LABEL(note), TRUE); gtk_label_set_max_width_chars(GTK_LABEL(note), 58);
-    gtk_grid_attach(GTK_GRID(grid), note, 0, 11, 2, 1);
+    gtk_grid_attach(GTK_GRID(grid), note, 0, 12, 2, 1);
     auto* tools = gtk_grid_new(); gtk_grid_set_row_spacing(GTK_GRID(tools), 10); gtk_grid_set_column_spacing(GTK_GRID(tools), 12);
     gtk_container_set_border_width(GTK_CONTAINER(tools), 16);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), tools, gtk_label_new("Tools"));
@@ -596,10 +699,17 @@ struct Chat {
     gtk_grid_attach(GTK_GRID(tools), gtk_label_new("SearXNG search URL"), 0, 5, 1, 1);
     gtk_grid_attach(GTK_GRID(tools), search_url, 1, 5, 1, 1);
     auto* search_token = gtk_entry_new(); accessible(search_token, "Brave API key");
-    gtk_entry_set_text(GTK_ENTRY(search_token), initial.search_token.c_str());
-    gtk_entry_set_visibility(GTK_ENTRY(search_token), FALSE);
+    setup_secret(search_token, !initial.search_token.empty());
     gtk_grid_attach(GTK_GRID(tools), gtk_label_new("Brave API key"), 0, 6, 1, 1);
-    gtk_grid_attach(GTK_GRID(tools), search_token, 1, 6, 1, 1);
+    auto* key_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_box_pack_start(GTK_BOX(key_box), search_token, TRUE, TRUE, 0);
+    auto* forget_key = gtk_check_button_new_with_label("Remove saved key");
+    gtk_widget_set_tooltip_text(forget_key, "Removing the key also turns off web search if Brave is selected.");
+    gtk_box_pack_start(GTK_BOX(key_box), forget_key, FALSE, FALSE, 0);
+    gtk_widget_set_no_show_all(forget_key, initial.search_token.empty());
+    g_object_bind_property(forget_key, "active", search_token, "sensitive",
+        static_cast<GBindingFlags>(G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN));
+    gtk_grid_attach(GTK_GRID(tools), key_box, 1, 6, 1, 1);
     const auto limit = [&](const char* label, int value, int row) {
       auto* spin = gtk_spin_button_new_with_range(1, row == 7 ? 32 : 64, 1);
       gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value); accessible(spin, label);
@@ -646,8 +756,10 @@ struct Chat {
         Settings next = initial;
         if (const char* pid = gtk_combo_box_get_active_id(GTK_COMBO_BOX(provider_combo))) next.provider = pid;
         next.url = gtk_entry_get_text(GTK_ENTRY(url)); next.port = integer(port);
-        next.token = gtk_entry_get_text(GTK_ENTRY(token)); next.authenticate = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(auth));
+        next.authenticate = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(auth));
+        next.token = next.authenticate ? edited_secret(token, initial.token, "Bearer token") : "";
         next.tls_ca_file = gtk_entry_get_text(GTK_ENTRY(tls_ca));
+        next.streaming = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(streaming));
         next.ignore_tls_errors = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ignore_tls));
         if (!next.tls_ca_file.empty()) {
           GError* tls_error = nullptr;
@@ -668,8 +780,12 @@ struct Chat {
         next.web_search = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(web));
         next.search_provider = gtk_combo_box_get_active_id(GTK_COMBO_BOX(provider));
         next.search_url = gtk_entry_get_text(GTK_ENTRY(search_url));
-        next.search_token = gtk_entry_get_text(GTK_ENTRY(search_token));
-        if (!next.authenticate) next.token.clear();
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(forget_key))) {
+          next.search_token.clear();
+          if (next.search_provider == "brave") next.web_search = false;
+        } else {
+          next.search_token = edited_secret(search_token, initial.search_token, "Brave API key");
+        }
         if (next.ignore_tls_errors && !initial.ignore_tls_errors &&
             !confirm("Without certificate verification, an impersonator could receive messages and credentials. Continue anyway?", "Disable TLS verification?"))
           continue;
@@ -727,6 +843,9 @@ struct Chat {
       char rate[32] = "-";
       if (entry.tokens_per_second_samples)
         std::snprintf(rate, sizeof(rate), "%.1f", entry.average_tokens_per_second());
+      char delay[32] = "-";
+      if (entry.first_token_samples)
+        std::snprintf(delay, sizeof(delay), "%.2f", entry.first_token_seconds_sum / entry.first_token_samples);
       GtkTreeIter iter;
       gtk_list_store_append(stats_store, &iter);
       gtk_list_store_set(stats_store, &iter,
@@ -738,6 +857,7 @@ struct Chat {
           5, rate,
           6, std::to_string(entry.summaries).c_str(),
           7, entry.priced ? usd(entry.cost_usd).c_str() : "—",
+          8, delay,
           -1);
     }
     std::string summary = "Session total: " + std::to_string(total_replies) +
@@ -772,12 +892,12 @@ struct Chat {
     auto* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_container_set_border_width(GTK_CONTAINER(box), 12);
     gtk_container_add(GTK_CONTAINER(stats_window), box);
-    stats_store = gtk_list_store_new(8, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
+    stats_store = gtk_list_store_new(9, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
     auto* tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(stats_store));
     g_object_unref(stats_store);
     accessible(tree, "Per-model session statistics");
-    const char* headers[] = {"Model", "Replies", "Input tokens", "Output tokens", "Total tokens", "Avg tok/s", "Summaries", "Est. USD"};
-    for (int i = 0; i < 8; ++i) {
+    const char* headers[] = {"Model", "Replies", "Input tokens", "Output tokens", "Total tokens", "Avg tok/s", "Summaries", "Est. USD", "Avg first token (s)"};
+    for (int i = 0; i < 9; ++i) {
       auto* renderer = gtk_cell_renderer_text_new();
       if (i > 0) g_object_set(renderer, "xalign", 1.0f, nullptr);
       auto* col = gtk_tree_view_column_new_with_attributes(headers[i], renderer, "text", i, nullptr);

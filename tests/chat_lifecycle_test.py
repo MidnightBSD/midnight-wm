@@ -3,12 +3,43 @@
 # SPDX-License-Identifier: BSD-2-Clause
 """Run Chat lifecycle checks with private storage, display and session bus."""
 import contextlib
+import http.server
+import json
+import threading
+import time
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import tempfile
+
+class StreamHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path.endswith('/tokenize'):
+            self.do_GET()
+            return
+        assert body['stream']
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        self.wfile.write(b'data: {"choices":[{"delta":{"content":"Partial reply"}}]}\n\n')
+        # Never finish until GTK has actually displayed the preview.
+        for _ in range(500):
+            if (root / 'finish').exists():
+                break
+            time.sleep(.02)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":" completed"}}]}\n\ndata: [DONE]\n\n')
+
 
 with tempfile.TemporaryDirectory(prefix="midnight-chat-lifecycle-") as temporary:
     root = Path(temporary)
@@ -34,12 +65,17 @@ with tempfile.TemporaryDirectory(prefix="midnight-chat-lifecycle-") as temporary
             if not display:
                 raise RuntimeError("Xvfb failed to start")
             environment["DISPLAY"] = ":" + display
-            process = subprocess.Popen(["dbus-run-session", "--", sys.argv[1]],
+            fixture = http.server.ThreadingHTTPServer(('127.0.0.1', 0), StreamHandler)
+            threading.Thread(target=fixture.serve_forever, daemon=True).start()
+            process = subprocess.Popen(["dbus-run-session", "--", sys.argv[1],
+                                        str(fixture.server_port), str(root / "finish")],
                                        env=environment, start_new_session=True)
             try:
                 if process.wait(timeout=50):
                     raise RuntimeError("Chat lifecycle checks failed")
             finally:
+                fixture.shutdown()
+                fixture.server_close()
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=5)

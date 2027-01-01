@@ -28,6 +28,7 @@ struct Settings {
   bool authenticate{};
   std::string tls_ca_file;
   bool ignore_tls_errors{};
+  bool streaming{true};
   bool file_search{}, system_information{}, package_queries{}, web_search{};
   std::string search_provider{"brave"}, search_url, search_token;
 };
@@ -113,7 +114,7 @@ struct ContextInfo {
   std::size_t summaries{}, requests{};
   double cost_usd{};
   bool estimated{}, priced{};
-  double tokens_per_second{};
+  double tokens_per_second{}, first_token_seconds{};
 };
 struct ModelStats {
   std::size_t replies{}, summaries{};
@@ -122,6 +123,8 @@ struct ModelStats {
   bool estimated{}, priced{}, unpriced{};
   std::uint64_t input_tokens{};
   std::uint64_t output_tokens{};
+  double first_token_seconds_sum{};
+  std::size_t first_token_samples{};
   double tokens_per_second_sum{};
   std::size_t tokens_per_second_samples{};
   std::uint64_t total_tokens() const { return input_tokens + output_tokens; }
@@ -141,6 +144,10 @@ inline void record_model_stats(std::map<std::string, ModelStats>& stats, const s
   entry.cost_usd += info.cost_usd;
   entry.input_tokens += info.input_tokens;
   entry.output_tokens += info.output_tokens;
+  if (reply && info.first_token_seconds > 0) {
+    entry.first_token_seconds_sum += info.first_token_seconds;
+    ++entry.first_token_samples;
+  }
   if (info.tokens_per_second > 0.0) {
     entry.tokens_per_second_sum += info.tokens_per_second;
     ++entry.tokens_per_second_samples;
@@ -165,6 +172,10 @@ Thread compact(const Settings& settings, Thread thread, GCancellable* cancel, Co
 // Runs off the GTK thread. Updates a copy, committing summaries only on success.
 // Each model-requested tool requires explicit authorization before execution.
 using ToolConfirm = std::function<bool(const ToolUse& tool, bool has_local_results)>;
+// Worker-thread text fragments. An empty fragment clears the tentative
+// text when the model requests tools instead of finishing the answer.
+using ReplyDelta = std::function<void(std::string_view)>;
 Thread complete(const Settings& settings, Thread thread, GCancellable* cancel, ContextInfo* info = nullptr,
-    const ToolConfirm& confirm = {}, const Progress& progress = {}, const DailyBudget* daily = nullptr);
+    const ToolConfirm& confirm = {}, const Progress& progress = {}, const DailyBudget* daily = nullptr,
+    const ReplyDelta& preview = {});
 }

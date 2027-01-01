@@ -65,15 +65,27 @@ when needed. Removing a server leaves conversations intact.
 In **Settings**, enter a base URL (normally `http://localhost/v1`) and port:
 11434 for Ollama or 8080 for llama.cpp. Port 0 uses the port in the URL or its
 scheme default. Authentication is off by default; enable it for an optional
-bearer token. **Refresh models** fills the editable model dropdown from
+bearer token. Leave a saved token or Brave API key blank to keep it, or enter a
+replacement. To remove a bearer token, disable authentication and save. For
+Brave, select **Remove saved key** in Tools and save. This turns off web search
+if Brave is selected. **Refresh models** fills the editable model dropdown from
 `/v1/models`. Select a downloaded chat model, or type its name when discovery
 is unavailable. The protocol follows the [Ollama compatibility API](https://docs.ollama.com/api/openai-compatibility)
 and [llama.cpp server API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 
 Conversations appear on the left. **Ctrl+Enter** sends; Enter adds a newline.
 **Stop** cancels generation. **Send / Retry** with an empty input retries an
-unanswered message; replacement text edits that pending message. Replies appear
-when generation completes. Requests have a configurable deadline and run off
+unanswered message. Replacement text edits that pending message.
+
+Replies stream into the transcript by default. If a server rejects streaming
+or usage reporting, turn off **Settings → Connection → Stream replies as they arrive**
+for that profile. Servers that return ordinary JSON show the reply all at once.
+Summaries always use ordinary JSON. Only completed replies enter history.
+Stopping a stream or losing the connection clears the preview and leaves the
+message available for manual retry. Tool requests wait for the full stream
+before validation and approval.
+
+Requests have a configurable deadline and run off
 the UI thread. You can switch conversations while waiting; drafts stay with
 their conversation for the lifetime of the application.
 
@@ -88,7 +100,9 @@ Enter the profile's input and output prices in USD per million tokens to enable
 cost estimates. Use separate profiles for differently priced models. **Stats**
 includes manual and automatic summary calls and all tool rounds. Resetting
 session statistics leaves the daily counter intact. Chat uses server token
-counts when available and estimates missing counts. The client cannot enforce
+counts when available and estimates missing counts, including text received
+before an interruption. Stats also shows the average time from starting the
+final streamed request to receiving its first text fragment. The client cannot enforce
 a provider billing cap or count work for which it received no response.
 
 Set **Context tokens** to the server's actual configured context size; this

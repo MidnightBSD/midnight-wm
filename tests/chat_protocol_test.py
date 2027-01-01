@@ -93,7 +93,47 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Retry-After', '30')
             self.end_headers()
             return
-        assert body['model'].startswith('fixture') and body['stream'] is False
+        model = body['model']
+        summary = body['messages'][0]['content'].startswith('Summarize')
+        assert body['stream'] == (not summary and model != 'fixture-buffered')
+        if body['stream']:
+            assert body['stream_options'] == {'include_usage': True}
+        else:
+            assert 'stream_options' not in body
+        if model in ('fixture-json-usage', 'fixture-json-filtered'):
+            choices = [] if model.endswith('usage') else [{'finish_reason': 'content_filter'}]
+            self.respond(json.dumps({'choices': choices, 'usage': {'prompt_tokens': 120, 'completion_tokens': 30}}).encode())
+            return
+        if model.startswith('fixture-stream'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.end_headers()
+            try:
+                if model == 'fixture-stream-usage':
+                    self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\ndata: [DONE]\n\n')
+                    return
+                self.wfile.write(b': ping\r\n\r\ndata: {"choices":[{"delta":{"role":"assistant","content":null}}]}\r\n\r\n')
+                self.wfile.write(b'data: {"choices":\r\ndata: [{"delta":{"content":"Hi \xe6')
+                time.sleep(.03)
+                self.wfile.write(b'\xb5\xb7"}}]}\r\n\r')
+                if model == 'fixture-stream-drop':
+                    return
+                if model == 'fixture-stream-error':
+                    self.wfile.write(b'\ndata: {"error":{"message":"failed"}}\n\n')
+                elif model == 'fixture-stream-invalid':
+                    self.wfile.write(b'\ndata: {bad}\n\n')
+                elif model == 'fixture-stream-huge':
+                    self.wfile.write(b'\ndata: {"choices":[{"delta":{"content":"' + b'x' * 262144 + b'"}}]}\n\n')
+                else:
+                    time.sleep(.25)  # Separate first text from completion.
+                    reason = 'content_filter' if model.endswith('filtered') else 'stop'
+                    chunk = {'choices': [{'delta': {'content': '!'}, 'finish_reason': reason}]}
+                    self.wfile.write(b'\ndata: ' + json.dumps(chunk).encode() + b'\n\n')
+                    self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30}}\n\n')
+                self.wfile.write(b'data: [DONE]\n\n')
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if body['model'] == 'fixture-small':
             assert 256 + sum(estimate(m['content']) + 32 for m in body['messages']) + body['max_tokens'] <= 2048
         assert 'tools' not in body

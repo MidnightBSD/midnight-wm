@@ -98,6 +98,49 @@ int main(int argc, char** argv) {
     auto priced = s;
     priced.input_price = 2000000; priced.output_price = 5000000;
     Thread one; one.messages.push_back({"user", "How much?"});
+    auto streamed = priced;
+    require(streamed.streaming, "Streaming default off");
+    streamed.model = "fixture-stream";
+    DailyBudget stream_day{root / "data/stream-day.json", 3000};
+    ContextInfo streamed_info;
+    std::vector<std::string> fragments;
+    auto result = complete(streamed, one, cancel, &streamed_info, {}, {}, &stream_day,
+        [&](std::string_view fragment) { fragments.emplace_back(fragment); });
+    require(fragments == std::vector<std::string>{"Hi 海", "!"} && result.messages.back().text == "Hi 海!",
+        "Streamed text assembly failed");
+    require(stream_day.used() == 150 && !streamed_info.estimated && streamed_info.first_token_seconds > 0 &&
+        std::abs(streamed_info.cost_usd - 0.000390) < 1e-10, "Streamed usage or timing wrong");
+    // With no provider timing the rate uses the actual request duration.
+    require(streamed_info.tokens_per_second > 0 &&
+        streamed_info.first_token_seconds + 0.15 < 30.0 / streamed_info.tokens_per_second,
+        "First token time includes the delayed completion");
+    for (const std::string model : {"fixture-stream-usage", "fixture-json-usage",
+                                    "fixture-stream-filtered", "fixture-json-filtered"}) {
+      streamed.model = model;
+      const auto before = stream_day.used();
+      ContextInfo failed;
+      std::string error;
+      try { complete(streamed, one, cancel, &failed, {}, {}, &stream_day); }
+      catch (const std::runtime_error& e) { error = e.what(); }
+      require(error.contains(model.ends_with("filtered") ? "provider filtered" : "no choices"),
+          "Missing filtered or empty reply diagnosis");
+      require(failed.requests == 1 && !failed.estimated && failed.input_tokens == 120 &&
+          failed.output_tokens == 30 && stream_day.used() == before + 150 &&
+          std::abs(failed.cost_usd - 0.000390) < 1e-10, "Failed reply usage lost or counted twice");
+    }
+    for (auto suffix : {"drop", "error", "invalid", "huge"}) {
+      streamed.model = std::string("fixture-stream-") + suffix;
+      ContextInfo partial;
+      rejects([&] { complete(streamed, one, cancel, &partial); });
+      require(partial.estimated && partial.requests == 1 && partial.output_tokens == estimate_tokens("Hi 海"),
+          "Incorrect partial reply token estimate");
+    }
+    streamed.streaming = false;
+    streamed.model = "fixture-buffered";
+    save_settings(root / "config/stream.json", streamed);
+    auto buffered = load_settings(root / "config/stream.json");
+    require(!buffered.streaming && complete(buffered, one, cancel).messages.back().text == "Hello Robin.",
+        "Disabled streaming not preserved");
     ContextInfo charged;
     complete(priced, one, cancel, &charged, {}, {}, &daily);
     require(charged.requests == 1 && !charged.estimated && daily.used() == 150 &&
