@@ -30,6 +30,11 @@ roots, memory registers
 .Pq Li MC , Li MR , Li M+ , Li M- ,
 and a clickable calculation history.
 .Pp
+Expressions are limited to 4096 bytes and 64 parser levels, including
+the outer expression, nested parentheses, function calls, unary signs,
+and powers.
+The history keeps the most recent 100 calculations.
+.Pp
 Options:
 .Bl -tag -width Ds
 .It Fl -version

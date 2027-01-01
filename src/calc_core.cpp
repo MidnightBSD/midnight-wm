@@ -22,9 +22,7 @@ class Parser {
     auto val = parse_add_sub();
     if (!val) return val;
     skip_ws();
-    if (pos_ < input_.size()) {
-      return std::unexpected(std::string("Unexpected character: '") + input_[pos_] + "'");
-    }
+    if (pos_ < input_.size()) return unexpected_character();
     if (!std::isfinite(*val)) return std::unexpected("Result is undefined or out of range");
     return (*val == 0.0) ? 0.0 : *val;
   }
@@ -33,6 +31,12 @@ class Parser {
   std::string_view input_;
   const CalcState& state_;
   std::size_t pos_{0};
+  std::size_t depth_{0};
+
+  // A single byte from the input may be a control or part of a UTF-8 character.
+  std::unexpected<std::string> unexpected_character() const {
+    return std::unexpected("Unexpected character at byte " + std::to_string(pos_ + 1));
+  }
 
   void skip_ws() {
     while (pos_ < input_.size() && std::isspace(static_cast<unsigned char>(input_[pos_]))) ++pos_;
@@ -63,6 +67,7 @@ class Parser {
       } else {
         break;
       }
+      if (!std::isfinite(*lhs)) return std::unexpected("Arithmetic result out of range");
     }
     return lhs;
   }
@@ -89,11 +94,21 @@ class Parser {
       } else {
         break;
       }
+      if (!std::isfinite(*lhs)) return std::unexpected("Arithmetic result out of range");
     }
     return lhs;
   }
 
+  // Every recursive path (sign, exponent, group or function) passes here.
   std::expected<double, std::string> parse_unary() {
+    if (depth_ >= calc_max_depth) return std::unexpected("Expression nested too deeply");
+    ++depth_;
+    auto result = parse_signed_power();
+    --depth_;
+    return result;
+  }
+
+  std::expected<double, std::string> parse_signed_power() {
     skip_ws();
     if (match('+')) return parse_unary();
     if (match('-')) {
@@ -228,12 +243,17 @@ class Parser {
       return value;
     }
 
-    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+    const auto identifier_char = [](char ch) {
+      return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+    };
+    if (identifier_char(c)) {
       const std::size_t start = pos_;
-      while (pos_ < input_.size() &&
-             (std::isalnum(static_cast<unsigned char>(input_[pos_])) || input_[pos_] == '_')) {
+      while (pos_ < input_.size()) {
+        const char ch = input_[pos_];
+        if (!identifier_char(ch) && !(ch >= '0' && ch <= '9')) break;
         ++pos_;
       }
+      if (pos_ - start > 32) return std::unexpected("Identifier too long");
       std::string ident(input_.substr(start, pos_ - start));
       std::ranges::transform(ident, ident.begin(), [](unsigned char ch) {
         return static_cast<char>(std::tolower(ch));
@@ -244,7 +264,9 @@ class Parser {
         auto arg = parse_add_sub();
         if (!arg) return arg;
         if (!match(')')) return std::unexpected("Missing closing ')' after function argument");
-        return call_function(ident, *arg);
+        auto result = call_function(ident, *arg);
+        if (result && !std::isfinite(*result)) return std::unexpected("Function result out of range");
+        return result;
       }
 
       if (ident == "pi") return std::numbers::pi;
@@ -259,13 +281,14 @@ class Parser {
       return std::numbers::pi;
     }
 
-    return std::unexpected(std::string("Unexpected character: '") + c + "'");
+    return unexpected_character();
   }
 };
 
 }  // namespace
 
 std::expected<double, std::string> evaluate_expression(std::string_view expr, const CalcState& state) {
+  if (expr.size() > calc_expression_bytes) return std::unexpected("Expression too long");
   return Parser(expr, state).parse();
 }
 
