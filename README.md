@@ -55,8 +55,10 @@ up to 32 profiles are supported. Each profile has its own endpoint, optional
 bearer token, model, context/reply limits, request deadline, and tool settings.
 New profiles start with authentication and tools disabled. Your existing
 single-server settings become the first profile without losing their values.
-Switching keeps the current conversation and draft; subsequent messages and
-conversation context go to the selected server. Switching is disabled while a
+Switching keeps the current conversation and draft. Before sending or compacting,
+review the destination and choose **Send once** or **Remember and send**.
+Remembered approval is limited to this conversation, profile, endpoint, model
+and session. Editing server settings clears approvals. Switching is disabled while a
 request is running. Each server remembers its model; refresh its model list
 when needed. Removing a server leaves conversations intact.
 
@@ -75,20 +77,36 @@ when generation completes. Requests have a configurable deadline and run off
 the UI thread. You can switch conversations while waiting; drafts stay with
 their conversation for the lifetime of the application.
 
+**Temporary chat** starts a conversation held in memory until deletion or exit.
+The client omits its messages, title, summaries and tool results from saved history.
+The selected server and search providers can still retain requests. Temporary
+chats count toward usage.
+
+**Settings → Usage** sets one daily token budget for all server profiles.
+Zero means unlimited. The counter resets at local midnight and survives restarts.
+Enter the profile's input and output prices in USD per million tokens to enable
+cost estimates. Use separate profiles for differently priced models. **Stats**
+includes manual and automatic summary calls and all tool rounds. Resetting
+session statistics leaves the daily counter intact. Chat uses server token
+counts when available and estimates missing counts. The client cannot enforce
+a provider billing cap or count work for which it received no response.
+
 Set **Context tokens** to the server's actual configured context size; this
 setting does not change the server. The client reserves reply space and uses
 a conservative UTF-8 byte estimate plus template overhead. When necessary,
 older complete turns are summarized by the same model in bounded batches.
-Summaries can lose details; full original transcripts remain visible locally.
+Generated summaries travel as labeled, untrusted background in the user message.
+Summaries can lose details. Original messages remain visible in the conversation.
 **Reset context** excludes previous turns from subsequent requests while
 preserving the transcript. Very large individual turns produce an error
 instead of being silently truncated.
 
 The **Tools** tab in Settings enables each tool separately; all are off by
 default. A model with tool-calling support is required when tools are enabled.
-The client executes requests locally and sends the results to the configured
-model server. Tool names, arguments and result previews appear in the saved
-transcript. Tool outputs are treated as data and never executed as instructions.
+Chat asks before each tool call and displays its arguments and destination.
+Declining skips that call. Authorized results go to the selected model server.
+Tool names, arguments and result previews appear in the transcript.
+Tool outputs are treated as data and never executed as instructions.
 
 - **File search** searches the locate database for literal filename matches and
   returns up to 20 currently readable paths. It does not read file contents;
@@ -127,9 +145,14 @@ Server profiles and the selected server (including any tokens) are stored in
 `$XDG_CONFIG_HOME/midnightbsd-chat/settings.json`, and transcripts and summaries
 in `$XDG_DATA_HOME/midnightbsd-chat/conversations.json`. Defaults are `~/.config`
 and `~/.local/share`. Directories are private (0700), files are private (0600),
-and saves use atomic replacement. Tokens are not encrypted at rest. HTTP is
+and saves use atomic replacement. The private file beside the conversations,
+`daily-usage.json`, contains only the local date and token count.
+Tokens are not encrypted at rest. HTTP is
 unencrypted; HTTPS verifies certificates. Redirects and environment proxies
-are disabled. No request is made until you refresh models or send a message.
+are disabled. Ignoring TLS certificate errors requires confirmation and shows
+a persistent warning. HTTP 429 pauses requests to that service for the
+Retry-After interval (1 second to 24 hours, default 60 seconds). Chat never
+automatically resends a message after a rate limit.
 Invalid or insecure files are reported and left intact; repair or move the
 reported file before restarting. History is bounded to 16 MiB and 1000 threads.
 

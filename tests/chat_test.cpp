@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "chat_core.hpp"
 #include "private_state.hpp"
+#include "chat_rate_limit.hpp"
+#include <cmath>
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -92,6 +94,45 @@ int main(int argc, char** argv) {
     struct stat st{};
     require(stat((root / "data/threads.json").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "History permissions");
     if (argc > 4) { g_object_unref(cancel); return 0; }
+    DailyBudget daily{root / "data/daily.json", 3000};
+    auto priced = s;
+    priced.input_price = 2000000; priced.output_price = 5000000;
+    Thread one; one.messages.push_back({"user", "How much?"});
+    ContextInfo charged;
+    complete(priced, one, cancel, &charged, {}, {}, &daily);
+    require(charged.requests == 1 && !charged.estimated && daily.used() == 150 &&
+        std::abs(charged.cost_usd - 0.000390) < 1e-10, "Daily usage or price wrong");
+    require(stat(daily.path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "Usage permissions");
+    DailyBudget reopened{daily.path, 150};
+    auto blocked = s; blocked.url.insert(blocked.url.rfind("/v1"), "/over-budget");
+    rejects([&] { complete(blocked, one, cancel, nullptr, {}, {}, &reopened); });
+    require(reopened.used() == 150, "Budget reset across profiles or restarts");
+    require(midnight::write_private_state(daily.path, R"({"date":20000101,"tokens":99999})").has_value() &&
+        daily.used() == 0, "Local day did not reset");
+    auto capped = s;
+    capped.model = "fixture-capped";
+    DailyBudget small_day{root / "data/capped.json", 400};
+    complete(capped, one, cancel, nullptr, {}, {}, &small_day);
+    require(small_day.used() == 150, "Capped request charged for unused output");
+    auto unmetered = s; unmetered.model = "fixture-unmetered";
+    complete(unmetered, one, cancel, &charged, {}, {}, &daily);
+    require(charged.estimated && charged.output_tokens && daily.used() == charged.input_tokens + charged.output_tokens,
+        "Unreported usage not estimated");
+    for (const auto* route : {"/throttled", "/dated", "/no-delay"}) {
+      auto limited = s; limited.url.insert(limited.url.rfind("/v1"), route);
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        try { complete(limited, one, cancel); require(false, "429 ignored"); }
+        catch (const RateLimited& e) {
+          const std::string why = e.what();
+          require(why.find("429") != std::string::npos, "Unclear rate limit message");
+          if (!attempt) {
+            const auto seconds = std::stoi(why.substr(why.find("again in ") + 9));
+            if (limited.url.find("/dated/") != std::string::npos) require(seconds > 110 && seconds <= 120, "HTTP date ignored");
+            else require(seconds == (limited.url.find("/throttled/") != std::string::npos ? 30 : 60), "Retry-After ignored");
+          }
+        }
+      }
+    }
     // Discovery is scoped to the selected model and can only lower the cap.
     auto discovered = s; discovered.context = 16384; discovered.model = "fixture-running";
     auto limit = context_limit(discovered, cancel);
@@ -137,6 +178,9 @@ int main(int argc, char** argv) {
     auto small = s; small.context = 8192; small.model = "fixture-small";
     ContextInfo info;
     auto packed = complete(small, early, cancel, &info);
+    require(info.summaries > 0 && info.requests == info.summaries + 1 &&
+        info.summary_tokens == info.summaries * 150 && info.input_tokens == info.requests * 120 &&
+        info.output_tokens == info.requests * 30, "Automatic summary usage missing");
     require(info.tokens == 2048 && packed.compacted > 0, "Did not compact before the discovered limit");
     require(packed.compacted <= 4 && packed.messages[4].text == early.messages[4].text,
         "Compaction failed to preserve newest complete turn");
@@ -145,7 +189,15 @@ int main(int argc, char** argv) {
     require(complete(configured_small, early, cancel).compacted > 0, "Early compaction trigger failed");
     auto manual = early; manual.messages.pop_back();
     std::vector<std::pair<std::size_t, std::size_t>> progress;
-    auto compacted = compact(s, manual, cancel, nullptr, [&](std::size_t done, std::size_t total) { progress.emplace_back(done, total); });
+    const auto before_summary = daily.used();
+    auto compacted = compact(priced, manual, cancel, &charged,
+        [&](std::size_t done, std::size_t total) { progress.emplace_back(done, total); }, &daily);
+    std::map<std::string, ModelStats> stats;
+    record_model_stats(stats, priced.model, charged, false);
+    const auto& manual_stats = stats.at(priced.model);
+    require(manual_stats.replies == 0 && manual_stats.summaries == 2 &&
+        manual_stats.summary_tokens == 300 && daily.used() == before_summary + 300 &&
+        std::abs(manual_stats.cost_usd - 0.000780) < 1e-10, "Manual summary usage missing");
     require(compacted.compacted == 4 && compacted.messages.size() == manual.messages.size() &&
         compacted.messages.back().text == manual.messages.back().text, "Manual compaction lost latest turn/transcript");
     require(progress.size() == 2 && progress.back() == std::pair<std::size_t, std::size_t>(4, 6), "Compaction progress not reported");
@@ -189,9 +241,13 @@ int main(int argc, char** argv) {
     second.settings.model = "second-model"; second.settings.authenticate = true; second.settings.token = "second-secret";
     second.settings.tls_ca_file = "/etc/ssl/litellm-ca.pem"; second.settings.ignore_tls_errors = true;
     second.settings.context = 16384; second.settings.system_information = true;
+    profiles.daily_limit = 120000;
+    second.settings.input_price = 1500000; second.settings.output_price = 3500000;
     profiles.selected = second.id; profiles.servers.push_back(second);
     save_server_profiles(profile_path, profiles);
     const auto reloaded_profiles = load_server_profiles(profile_path);
+    require(reloaded_profiles.daily_limit == 120000 && reloaded_profiles.servers.at(1).settings.input_price == 1500000 &&
+        reloaded_profiles.servers.at(1).settings.output_price == 3500000, "Budget or cost settings lost");
     require(reloaded_profiles.selected == second.id && reloaded_profiles.servers.size() == 2 &&
         reloaded_profiles.servers[0].settings.token == "legacy-secret" &&
         reloaded_profiles.servers[0].settings.provider == "ollama" &&

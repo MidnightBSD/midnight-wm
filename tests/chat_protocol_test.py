@@ -29,6 +29,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         requests.append((self.path, self.headers.get('Authorization'), None))
+        if self.path.startswith(('/dated/', '/no-delay/')):
+            self.send_response(429)
+            if self.path.startswith('/dated/'):
+                self.send_header('Retry-After', self.date_time_string(time.time() + 120))
+            self.end_headers()
+            return
         if '/slow/' in self.path:
             time.sleep(1)
         if '/unauthorized/' in self.path:
@@ -82,6 +88,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.respond(json.dumps({'tokens': [1] * ((len(body['content'].encode()) + 3) // 4)}).encode())
             return
         assert self.path.endswith('/v1/chat/completions')
+        if self.path.startswith('/throttled/'):
+            self.send_response(429)
+            self.send_header('Retry-After', '30')
+            self.end_headers()
+            return
         assert body['model'].startswith('fixture') and body['stream'] is False
         if body['model'] == 'fixture-small':
             assert 256 + sum(estimate(m['content']) + 32 for m in body['messages']) + body['max_tokens'] <= 2048
@@ -97,6 +108,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             'choices': [{'message': {'role': 'assistant', 'content': answer, 'tool_calls': None}}],
             'usage': {'prompt_tokens': 120, 'completion_tokens': 30, 'total_tokens': 150},
         }
+        if body['model'] == 'fixture-unmetered':
+            del payload['usage']
         if body['model'] == 'fixture-timings':
             payload['timings'] = {'predicted_per_second': 42.5}
         self.respond(json.dumps(payload).encode())
@@ -125,6 +138,16 @@ try:
         env['MIDNIGHT_TEST_HTTPS_PORT'] = str(https_server.server_port)
         env['MIDNIGHT_TEST_HTTPS_CA'] = cert_path
         subprocess.run([sys.argv[1], 'http://127.0.0.1/v1', str(server.server_port), root], env=env, check=True, timeout=45)
+    assert any(body and body.get('model') == 'fixture-capped' and 0 < body['max_tokens'] < 128
+               for _, _, body in requests), 'reply allowance exceeded remaining budget'
+    assert not any('/over-budget/' in path for path, _, _ in requests), 'exhausted budget contacted server'
+    assert sum(path == '/throttled/v1/chat/completions' for path, _, _ in requests) == 1
+    for prefix in ('/dated/', '/no-delay/'):
+        assert sum(path.startswith(prefix) for path, _, _ in requests) == 1, 'metadata rate limit ignored'
+    contexts = [body['messages'] for _, _, body in requests if body and 'messages' in body]
+    assert all(sum(m['role'] == 'system' for m in row) == 1 for row in contexts)
+    assert any(m['role'] == 'user' and 'Generated earlier summary' in m['content'] and
+               'Robin enjoys walking by the sea.' in m['content'] for row in contexts for m in row)
     assert not any(path.startswith('/blank/') for path, _, _ in requests), 'blank message contacted server'
     assert any(body and 'messages' in body and body['messages'][-1]['content'] == '  \t海\n  '
                for _, _, body in requests), 'message formatting changed'

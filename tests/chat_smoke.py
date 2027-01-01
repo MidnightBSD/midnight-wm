@@ -71,7 +71,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if data['messages'][-1]['content'] == 'slow request':
             time.sleep(3)
         last = data['messages'][-1]
-        if args.tools and data.get('tools') and last['role'] == 'user' and not last['content'].startswith('What is my name?'):
+        if args.tools and data.get('tools') and last['role'] == 'user' and last['content'].startswith('My name is Robin'):
             self.respond({'choices': [{'message': {'content': None, 'tool_calls': [
                 {'id': 'system_test', 'type': 'function', 'function': {'name': 'system_information', 'arguments': '{}'}}]}}]})
         elif args.tools and data.get('tools') and (last.get('tool_call_id') == 'system_test' or last['role'] == 'user') and \
@@ -123,6 +123,12 @@ def key(keys):
     time.sleep(.15)
 def type_text(text):
     run('xdotool', 'type', '--clearmodifiers', '--', text)
+def permission(title, shortcut):
+    dialog = until(lambda: visible(title + r'\?'), title + ' dialog missing', timeout=10)
+    run('xdotool', 'windowactivate', '--sync', dialog)
+    key(shortcut)
+    until(lambda: not visible(title + r'\?'), title + ' dialog still open', timeout=5)
+
 def check_blank_send():
     before = threads()
     with request_received:
@@ -172,8 +178,15 @@ try:
     if server:
         check_blank_send()
     type_text('My name is Robin. Greet me briefly.')
+    if server:
+        before, count = threads(), len(server_requests)
+        key('ctrl+Return')
+        permission('Send conversation', 'Escape')
+        assert threads() == before and len(server_requests) == count, 'Declined conversation was sent or saved'
     key('ctrl+Return')
+    permission('Send conversation', 'alt+r')
     if args.tools:
+        permission('Allow local tool', 'alt+a')
         dialog = until(lambda: visible('Allow web search\\?'), 'web search confirmation missing', timeout=30)
         run('xdotool', 'windowactivate', '--sync', dialog)
         run('import', '-window', dialog, str(root / 'web-search-confirmation.png'))
@@ -191,7 +204,7 @@ try:
     if args.tools:
         dialog = until(lambda: visible('Allow web search\\?'), 'second web search confirmation missing', timeout=30)
         run('xdotool', 'windowactivate', '--sync', dialog)
-        key('alt+l')  # Allow all searches for this reply.
+        key('alt+a')  # Allow only this search.
     until(lambda: len(threads()[0]['messages']) == 4, 'context reply missing')
     assert 'Robin' in threads()[0]['messages'][-1]['content']
     if args.tools:
@@ -205,6 +218,7 @@ try:
     until(lambda: len(threads()) == 2, 'new conversation missing')
     type_text('Hello. Reply in one sentence.')
     key('ctrl+Return')
+    permission('Send conversation', 'alt+r')
     until(lambda: len(threads()[0]['messages']) == 2, 'second conversation reply missing')
     # Switch to the older conversation through the sidebar.
     g = geometry(window)
@@ -214,15 +228,21 @@ try:
     dialog = until(lambda: visible('Chat Settings'), 'settings missing')
     key('alt+d'); key('ctrl+a'); type_text('1200')
     run('import', '-window', dialog, str(root / 'settings.png'))
-    if args.tools:
-        key('ctrl+Page_Down')
-        run('import', '-window', dialog, str(root / 'tools.png'))
+    key('ctrl+Page_Down')
+    run('import', '-window', dialog, str(root / 'tools.png'))
+    key('ctrl+Page_Down')
+    key('alt+l'); key('ctrl+a'); type_text('200000')
+    key('alt+k'); key('ctrl+a'); type_text('2.25')
+    key('Tab'); key('ctrl+a'); type_text('5')
+    run('import', '-window', dialog, str(root / 'usage.png'))
     key('alt+s')
     until(lambda: not visible('Chat Settings'), 'settings did not save')
     saved_profiles = json.loads(settings.read_text())
     saved = next(item['settings'] for item in saved_profiles['servers'] if item['id'] == saved_profiles['selected_server'])
     assert saved['url'] == args.live
     assert saved['request_timeout'] == 1200
+    assert saved_profiles['daily_limit'] == 200000
+    assert saved['input_price'] == 2250000 and saved['output_price'] == 5000000
     assert saved['tool_rounds'] == 12 and saved['tool_calls'] == 24
     if args.tools:
         assert saved['system_information'] is True
@@ -245,6 +265,7 @@ try:
         key('alt+m'); key('ctrl+a'); type_text('second-model')
         key('alt+r'); time.sleep(.5)
         focus_input(window); type_text('Reply from second server'); key('ctrl+Return')
+        permission('Send conversation', 'alt+r')
         until(lambda: any(len(t['messages']) == before_counts[t['id']] + 2 for t in threads()),
               'Second server reply missing', timeout=10)
         assert any(secondary and body for secondary, body in server_requests)
@@ -259,6 +280,7 @@ try:
               'Original server was not selected', timeout=10)
         before_counts = {t['id']: len(t['messages']) for t in threads()}
         focus_input(window); type_text('Reply from original server'); key('ctrl+Return')
+        permission('Send conversation', 'alt+r')
         until(lambda: any(len(t['messages']) == before_counts[t['id']] + 2 for t in threads()),
               'Original server model/credentials were not restored', timeout=10)
         assert server_requests[-1][0] is False
@@ -283,6 +305,16 @@ try:
         type_text('Retry replacement')
         key('ctrl+Return')
         until(lambda: any(t['messages'][-1]['role'] == 'assistant' and len(t['messages']) >= 6 for t in threads()), 'retry missing')
+        before = history.read_bytes()
+        usage = history.parent / 'daily-usage.json'
+        recorded = json.loads(usage.read_text())['tokens']
+        key('alt+y')
+        focus_input(window); type_text('Temporary conversation fixture'); key('ctrl+Return')
+        permission('Send conversation', 'alt+s')
+        until(lambda: json.loads(usage.read_text())['tokens'] > recorded, 'Temporary request was not metered', timeout=10)
+        assert history.read_bytes() == before, 'Temporary chat changed saved transcripts'
+        assert 'Temporary conversation fixture' not in usage.read_text()
+        assert usage.stat().st_mode & 0o777 == 0o600
     # Close and restart to verify persistence through the GUI.
     key('alt+F4')
     app.wait(timeout=10)
@@ -327,7 +359,7 @@ try:
     run('import', '-window', dialog, str(root / 'confirmation.png'))
     run('xdotool', 'mousemove', str(g['X'] + g['WIDTH'] - 45), str(g['Y'] + g['HEIGHT'] - 22), 'click', '1')
     until(lambda: len(threads()) == 1, 'conversation deletion missing', timeout=10)
-    print('PASS: model refresh, chat, context, multiple threads, settings, server switching, persistence, reset, deletion, second WM rejection')
+    print('PASS: chat, send consent, profile switching, usage settings, temporary chat, persistence and reset')
     print('Artifacts:', root)
 finally:
     for process in reversed(processes):
