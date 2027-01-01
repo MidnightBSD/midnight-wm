@@ -1,6 +1,6 @@
 .\" Copyright (c) 2026 Lucas Holt
 .\" SPDX-License-Identifier: BSD-2-Clause
-.Dd December 30, 2026
+.Dd December 31, 2026
 .Dt MIDNIGHTBSD-PLAYER 1
 .Os
 .Sh NAME
@@ -18,6 +18,11 @@ M4A, MP4, MKV, WebM, AVI, and MOV) using GStreamer
 .Pp
 Files and directories passed on the command line, opened from the file manager,
 or dropped onto the window are added to the playlist.
+Only local files and directories are accepted.
+Symbolic links are skipped, and a file replaced after it was queued must
+be added again.
+The playlist holds up to 4096 tracks.
+Each scan examines at most 16384 paths, including unsupported files.
 .Sh KEYBOARD SHORTCUTS
 .Bl -tag -width Ds
 .It Space

@@ -141,7 +141,9 @@ endif()
 
 pkg_check_modules(GSTREAMER IMPORTED_TARGET gstreamer-1.0 gstreamer-video-1.0)
 if(GSTREAMER_FOUND)
+  pkg_check_modules(GLIB REQUIRED IMPORTED_TARGET glib-2.0)
   add_library(midnight_player STATIC src/player_core.cpp)
+  target_link_libraries(midnight_player PRIVATE PkgConfig::GLIB)
   target_include_directories(midnight_player PUBLIC src)
   target_compile_options(midnight_player PRIVATE -Wall -Wextra -Wpedantic)
 
