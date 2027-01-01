@@ -112,7 +112,9 @@ target_compile_options(midnightbsd-calculator PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(midnightbsd-calculator PRIVATE
   MIDNIGHT_WM_VERSION="${PROJECT_VERSION}")
 
-add_library(midnight_calendar STATIC src/calendar_core.cpp)
+pkg_check_modules(LIBICAL REQUIRED IMPORTED_TARGET libical>=3.0)
+add_library(midnight_calendar STATIC src/calendar_core.cpp src/icalendar.cpp)
+target_link_libraries(midnight_calendar PRIVATE PkgConfig::LIBICAL)
 target_include_directories(midnight_calendar PUBLIC src)
 target_compile_options(midnight_calendar PRIVATE -Wall -Wextra -Wpedantic)
 

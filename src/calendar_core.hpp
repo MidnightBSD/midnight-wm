@@ -28,6 +28,14 @@ struct CalendarEntry {
   std::vector<std::size_t> continuations;
 };
 
+struct CalendarImport {
+  std::vector<std::string> lines;
+  std::size_t duplicates{};
+  std::size_t cancelled{};
+  std::size_t unsupported{};
+  std::size_t invalid{};
+};
+
 class CalendarStore {
  public:
   CalendarStore() = default;
@@ -41,6 +49,9 @@ class CalendarStore {
       const std::filesystem::path& system_dir = "/usr/share/calendar");
 
   std::expected<void, std::string> save();
+
+  // Stage on a copy of the store. Only save() commits the preview to disk.
+  std::expected<CalendarImport, std::string> import_icalendar(const std::filesystem::path& source);
 
   std::vector<CalendarEntry> entries_for_date(CalendarDate date) const;
   std::vector<int> marked_days_in_month(int year, int month) const;

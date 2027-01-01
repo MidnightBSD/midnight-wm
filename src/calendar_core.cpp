@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 #include "calendar_core.hpp"
+#include "icalendar.hpp"
 
 #include <algorithm>
 #include <array>
@@ -43,6 +44,14 @@ int days_in_month(int year, int month) {
   if (month < 1 || month > 12) return 0;
   if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) return 29;
   return kDays[month];
+}
+
+// MidnightBSD calendar(1) accepts YYYY/MM/DD for a single occurrence.
+std::optional<CalendarDate> fixed_date(std::string_view spec) {
+  if (spec.size() != 10 || spec[4] != '/' || spec[7] != '/') return std::nullopt;
+  CalendarDate date{parse_uint(spec.substr(0, 4)), parse_uint(spec.substr(5, 2)), parse_uint(spec.substr(8))};
+  if (date.year < 1 || date.day < 1 || date.day > days_in_month(date.year, date.month)) return std::nullopt;
+  return date;
 }
 
 // Sakamoto's algorithm: 0 = Sunday .. 6 = Saturday
@@ -370,6 +379,7 @@ bool matches_calendar_date(std::string_view date_spec, CalendarDate date) {
   spec = trim(spec);
   if (spec.empty()) return false;
 
+  if (auto fixed = fixed_date(spec)) return *fixed == date;
   const std::string low = to_lower(spec);
   if (low.starts_with("easter")) {
     int offset = 0;
@@ -439,6 +449,7 @@ bool is_valid_calendar_date_spec(std::string_view spec) {
     return false;
   std::string trimmed = trim(spec);
   if (trimmed.empty()) return false;
+  if (fixed_date(trimmed)) return true;
   // Test against a leap year.
   for (int m = 1; m <= 12; ++m) {
     const int dim = days_in_month(2024, m);
@@ -485,6 +496,8 @@ std::expected<void, std::string> CalendarStore::load(const std::filesystem::path
     if (!text) return std::unexpected(text.error());
     original = std::move(*text);
   }
+  if (original && is_icalendar(*original))
+    return std::unexpected("Use Import to convert an iCalendar file into reminders.");
   auto lines = original ? split_lines(*original) : std::vector<std::string>{};
   if (lines.size() > max_lines) return std::unexpected("Too many calendar lines");
   user_file_ = std::move(path);
@@ -493,6 +506,55 @@ std::expected<void, std::string> CalendarStore::load(const std::filesystem::path
   user_lines_ = std::move(lines);
   reparse_loaded();
   return {};
+}
+
+std::expected<CalendarImport, std::string> CalendarStore::import_icalendar(const std::filesystem::path& source) {
+  if (user_file_.empty()) return std::unexpected("Open a calendar before importing.");
+  std::error_code ec;
+  const auto path = std::filesystem::absolute(source, ec);
+  if (ec || path.filename().empty()) return std::unexpected("Invalid iCalendar path");
+  Descriptor dir{open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+  if (dir.fd < 0) return std::unexpected(std::strerror(errno));
+  auto text = read_calendar(dir.fd, path.filename(), max_file_bytes);
+  if (!text) return std::unexpected(text.error());
+  if (!*text) return std::unexpected("iCalendar file not found");
+  auto result = convert_icalendar(**text);
+  if (!result) return result;
+
+  std::set<std::string> seen;
+  std::size_t size = 0;
+  for (const auto& line : user_lines_) size += line.size() + 1;
+  for (const auto& entry : entries_) {
+    if (entry.editable) seen.insert(entry.date_spec + "\t" + entry.description);
+  }
+  std::erase_if(result->lines, [&](const auto& line) {
+    if (seen.insert(line).second) return false;
+    ++result->duplicates;
+    return true;
+  });
+  if (result->lines.empty()) return result;
+  for (const auto& line : result->lines) {
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos) return std::unexpected("Invalid converted reminder");
+    const std::string_view record(line);
+    auto checked = event_line(record.substr(0, tab), record.substr(tab + 1));
+    if (!checked || *checked != line) return std::unexpected("Invalid converted reminder");
+    size += line.size() + 1;
+  }
+  if (size > max_file_bytes || user_lines_.size() + result->lines.size() > max_lines)
+    return std::unexpected("The imported reminders would exceed the calendar file limits.");
+  const auto first = user_lines_.size();
+  user_lines_.insert(user_lines_.end(), result->lines.begin(), result->lines.end());
+  reparse_loaded();
+  const auto added = std::ranges::count_if(entries_, [first](const CalendarEntry& e) {
+    return e.editable && e.line_index >= first;
+  });
+  if (static_cast<std::size_t>(added) != result->lines.size()) {
+    user_lines_.resize(first);
+    reparse_loaded();
+    return std::unexpected("Check the destination calendar for an unclosed comment.");
+  }
+  return result;
 }
 
 void CalendarStore::reparse_loaded() {
