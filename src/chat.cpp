@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 #include "chat_core.hpp"
+#include "chat_transcript.hpp"
 #include "chat_tools.hpp"
 #include "display_text.hpp"
 #include <cmath>
@@ -92,6 +93,9 @@ struct Chat {
   bool follow_transcript{}, scrolling_transcript{};
   std::vector<Thread> threads;
   std::string selected, active, preview;
+  Transcript display;
+  GtkWidget* markdown{};
+  int popup_offset{-1};
   std::unordered_map<std::string, std::string> drafts;
   guint deadline{};
   bool timed_out{};
@@ -211,49 +215,28 @@ struct Chat {
       job.reset_preview = false;
     }
     if (reset) clear_preview();
-    if (text.empty()) return;
-    if (selected == active) {
-      auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
-      GtkTextIter end;
-      gtk_text_buffer_get_end_iter(buffer, &end);
-      if (preview.empty()) gtk_text_buffer_insert(buffer, &end, "Assistant\n", -1);
-      gtk_text_buffer_insert(buffer, &end, text.data(), text.size());
-      scroll_transcript_to_end();
+    if (text.empty()) {
+      if (selected == active && !preview.empty()) display.update_preview(preview, {});
+      return;
     }
     if (preview.empty()) message("Receiving reply…");
     preview += text;
+    if (selected == active) {
+      display.update_preview(preview, text);
+      scroll_transcript_to_end();
+    }
   }
   void clear_preview() {
-    if (window && selected == active && !preview.empty()) {
-      auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
-      GtkTextIter first, end;
-      gtk_text_buffer_get_iter_at_offset(buffer, &first, preview_start);
-      gtk_text_buffer_get_end_iter(buffer, &end);
-      gtk_text_buffer_delete(buffer, &first, &end);
-    }
+    if (window && selected == active && !preview.empty()) display.clear_preview();
     preview.clear();
   }
-  int preview_start{};
   void render(bool preserve_scroll = false) {
     const bool keep = preserve_scroll && !follow_transcript && transcript_scroll;
     const double position = keep ? gtk_adjustment_get_value(transcript_scroll) : 0;
-    auto* t = current(); std::string text;
-    if (t) {
-      if (t->compacted) text = t->summary_model.empty() ? "[Earlier context summarized or reset; full transcript retained below.]\n\n"
-          : "[Earlier context summarized by " + t->summary_model + "; full transcript retained below.]\n\n";
-      for (const auto& m : t->messages) {
-        for (const auto& tool : m.tools)
-          text += "Tool: " + tool.name + "\nArguments: " + tool.arguments + "\n" + tool.result + "\n\n";
-        text += (m.role == "user" ? "You\n" : "Assistant\n") + m.text + "\n\n";
-      }
-      if (t->messages.empty()) text = "Start a conversation below. Choose your server and model in Settings.\n";
-    }
-    if (t && t->temporary)
-      text.insert(0, "Temporary chat • No local transcript. Servers may retain requests.\n\n");
+    auto* t = current();
+    display.render(t, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(markdown)));
+    if (t && t->id == active) display.update_preview(preview, preview);
     auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
-    preview_start = g_utf8_strlen(text.c_str(), text.size());
-    if (t && t->id == active && !preview.empty()) text += "Assistant\n" + preview;
-    gtk_text_buffer_set_text(buffer, text.c_str(), text.size());
     GtkTextIter end; gtk_text_buffer_get_end_iter(buffer, &end);
     gtk_text_buffer_place_cursor(buffer, &end);
     follow_transcript = !keep;
@@ -945,6 +928,27 @@ struct Chat {
       catch (const std::exception& error) { self.error_dialog(error.what()); }
     }), this); return w;
   }
+  static int transcript_offset(GtkTextView* view, GdkEventButton* event) {
+    const auto type = gtk_text_view_get_window_type(view, event->window);
+    if (type != GTK_TEXT_WINDOW_TEXT) return -1;
+    int x, y;
+    gtk_text_view_window_to_buffer_coords(view, type, event->x, event->y, &x, &y);
+    GtkTextIter iter;
+    if (!gtk_text_view_get_iter_at_position(view, &iter, nullptr, x, y)) return -1;
+    return gtk_text_iter_get_offset(&iter);
+  }
+  void open_link(const std::string& url, guint32 time) {
+    auto* dialog = permission_dialog("Open link in browser?", url);
+    gtk_dialog_add_button(GTK_DIALOG(dialog), "_Open link", GTK_RESPONSE_OK);
+    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    if (!window || response != GTK_RESPONSE_OK) return;
+    GError* error = nullptr;
+    if (!gtk_show_uri_on_window(GTK_WINDOW(window), url.c_str(), time, &error)) {
+      message("Could not open this link in the browser.");
+      g_clear_error(&error);
+    }
+  }
   void build() {
     window = gtk_application_window_new(app); gtk_window_set_title(GTK_WINDOW(window), "Midnight Chat");
     gtk_window_set_icon_name(GTK_WINDOW(window), "midnightbsd-chat");
@@ -997,6 +1001,30 @@ struct Chat {
     auto* right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); gtk_widget_set_margin_start(right, 8);
     gtk_paned_pack2(GTK_PANED(pane), right, TRUE, FALSE);
     transcript = gtk_text_view_new(); accessible(transcript, "Conversation transcript");
+    display.init(GTK_TEXT_VIEW(transcript));
+    gtk_widget_set_tooltip_text(transcript, "Right-click a reply to copy Markdown, code or a link address.");
+    g_signal_connect(transcript, "button-press-event", G_CALLBACK(+[](GtkWidget* view, GdkEventButton* e, gpointer p) -> gboolean {
+      auto& s = *static_cast<Chat*>(p);
+      s.popup_offset = e->button == 3 ? transcript_offset(GTK_TEXT_VIEW(view), e) : -1;
+      return FALSE;
+    }), this);
+    g_signal_connect(transcript, "populate-popup", G_CALLBACK(+[](GtkTextView* view, GtkWidget* menu, gpointer p) {
+      auto& s = *static_cast<Chat*>(p);
+      if (!GTK_IS_MENU_SHELL(menu) || !s.current()) return;
+      auto* buffer = gtk_text_view_get_buffer(view);
+      GtkTextIter iter;
+      gtk_text_buffer_get_iter_at_mark(buffer, &iter, gtk_text_buffer_get_insert(buffer));
+      s.display.populate(GTK_MENU_SHELL(menu), *s.current(),
+          s.popup_offset >= 0 ? s.popup_offset : gtk_text_iter_get_offset(&iter));
+      s.popup_offset = -1;
+    }), this);
+    g_signal_connect(transcript, "event-after", G_CALLBACK(+[](GtkTextView* view, GdkEvent* event, gpointer p) {
+      if (event->type != GDK_BUTTON_RELEASE || event->button.button != 1 ||
+          gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view))) return;
+      auto& s = *static_cast<Chat*>(p);
+      const auto url = s.display.link(transcript_offset(view, &event->button));
+      if (!url.empty()) s.open_link(url, event->button.time);
+    }), this);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(transcript), FALSE);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(transcript), GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_left_margin(GTK_TEXT_VIEW(transcript), 12); gtk_text_view_set_right_margin(GTK_TEXT_VIEW(transcript), 12);
@@ -1019,6 +1047,13 @@ struct Chat {
     auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); gtk_box_pack_start(GTK_BOX(right), actions, FALSE, FALSE, 0);
     send = button(actions, "_Send / Retry", +[](Chat& s) { s.start(false); });
     stop = button(actions, "S_top", +[](Chat& s) { if (s.cancellable) g_cancellable_cancel(s.cancellable); });
+    markdown = gtk_check_button_new_with_label("Markdown");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(markdown), TRUE);
+    gtk_widget_set_tooltip_text(markdown, "Format assistant replies. Turn off to see the original text.");
+    gtk_box_pack_end(GTK_BOX(actions), markdown, FALSE, FALSE, 0);
+    g_signal_connect(markdown, "toggled", G_CALLBACK(+[](GtkToggleButton*, gpointer p) {
+      static_cast<Chat*>(p)->render(true);
+    }), this);
     status = gtk_label_new("Configure a local server in Settings, then refresh models.");
     gtk_label_set_line_wrap(GTK_LABEL(status), TRUE); gtk_label_set_xalign(GTK_LABEL(status), 0);
     gtk_label_set_max_width_chars(GTK_LABEL(status), 100); gtk_box_pack_start(GTK_BOX(outer), status, FALSE, FALSE, 0);

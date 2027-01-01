@@ -31,7 +31,7 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        self.wfile.write(b'data: {"choices":[{"delta":{"content":"Partial reply"}}]}\n\n')
+        self.wfile.write(b'data: {"choices":[{"delta":{"content":"**Partial reply**"}}]}\n\n')
         # Never finish until GTK has actually displayed the preview.
         for _ in range(500):
             if (root / 'finish').exists():

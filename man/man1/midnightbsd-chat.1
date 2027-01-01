@@ -45,7 +45,19 @@ requests.
 Select conversations on the left or create a new conversation.
 Control+Enter sends a message; Enter inserts a newline.
 Whitespace alone does not send a message or replace an unanswered message.
-Replies stream into the transcript as plain text by default.
+Replies stream into the transcript with Markdown formatting enabled.
+Clear the Markdown checkbox beside Stop to view the original text.
+The setting lasts for the session.
+Right-click a completed reply for Copy Markdown or formatted code for Copy code.
+Formatting supports CommonMark, simple strikethrough and rectangular pipe
+tables with plain-text cells.
+Large, deeply nested or older replies may appear as plain text.
+User messages and tool output stay literal.
+History and requests retain the original Markdown.
+HTML is displayed literally and images are never fetched.
+Click an underlined HTTP or HTTPS link to review the destination before
+opening it in the browser.
+.Pp
 Disable Stream replies as they arrive in Settings / Connection for a
 server that rejects streaming or stream usage reporting.
 Servers that return ordinary JSON display the entire reply at once.

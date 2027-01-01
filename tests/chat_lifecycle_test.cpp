@@ -4,12 +4,160 @@
 #define main midnight_chat_application_main
 #include "../src/chat.cpp"
 #undef main
+#include <cstring>
 #include <iostream>
 #include <fstream>
 
 namespace {
 void require(bool condition, const char* message) {
   if (!condition) throw std::runtime_error(message);
+}
+void check_markdown(Chat& chat) {
+  const std::string raw =
+      "# 計画\n\n**Bold** and *italic*, ~~obsolete~~ and `inline`.\n\n"
+      "> Quote\n\n1. First\n2. Second\n   - Nested\n\n---\n\n"
+      "```sh\necho '<b>**literal**</b>'\n```\n\n"
+      "| Item | Qty |\n| --- | ---: |\n| 海 | 1 |\n\n"
+      "[Docs](https://example.org/help) [Unsafe](file:///tmp/test) "
+      "![Alt](https://example.org/pixel.png) <b>literal</b>";
+  auto& messages = chat.current()->messages;
+  messages = {{"user", "**literal user**"}, {"assistant", raw,
+      {{"fixture", "test", "{}", "**literal tool**"}}}};
+  chat.render();
+  const auto text = contents(chat.transcript);
+  require(text.contains("**literal user**") && text.contains("**literal tool**") &&
+      text.contains("Bold and italic, obsolete and inline.") && text.contains("▎ Quote") &&
+      text.contains("2. Second\n    • Nested") && text.contains("海   │ 1") &&
+      text.contains("Docs (https://example.org/help)") && text.contains("[Image: Alt]") &&
+      !text.contains("pixel.png") && text.contains("<b>literal</b>"), "Markdown rendering failed");
+  auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(chat.transcript));
+  const auto offset = [&](const char* value) {
+    const auto pos = text.find(value);
+    require(pos != std::string::npos, "Missing transcript text");
+    return static_cast<int>(g_utf8_strlen(text.data(), pos));
+  };
+  const auto styled = [&](const char* value, const char* name) {
+    GtkTextIter iter;
+    gtk_text_buffer_get_iter_at_offset(buffer, &iter, offset(value));
+    return gtk_text_iter_has_tag(&iter, gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(buffer), name));
+  };
+  require(styled("計画", "h1") && styled("Bold", "strong") && styled("italic", "emphasis") &&
+      styled("obsolete", "strike") && styled("inline", "inline-code") && styled("echo", "code") &&
+      styled("Item", "table") && styled("**literal tool**", "tool"), "Missing GTK text tags");
+  require(chat.display.link(offset("Docs")) == "https://example.org/help" &&
+      chat.display.link(offset("Unsafe")).empty(), "Invalid link action");
+  const auto strike = format_reply(R"(海 \~\~literal\~\~ &amp; ~~active~~ \\~~even~~ \~~single\~~)");
+  require(strike.text == R"(海 ~~literal~~ & active \even ~~single~~)" && strike.spans.size() == 2,
+      "Escaped tildes confused with active delimiters");
+  for (auto url : {"javascript:alert(1)", "data:text/html,test", "https://u@example.org/", "http:///bad", "HtTpS://u@example.org/", "FiLe:///tmp/test"}) {
+    auto reply = format_reply(std::string("[Label](") + url + ")");
+    for (const auto& span : reply.spans) require(span.destination.empty(), "Unsafe link enabled");
+  }
+  // Simulate releasing the mouse over the visible link. Decline the dialog
+  // without opening a browser or contacting a remote server.
+  auto* view = GTK_TEXT_VIEW(chat.transcript);
+  while (g_main_context_iteration(nullptr, FALSE)) {}
+  GtkTextIter link;
+  gtk_text_buffer_get_iter_at_offset(buffer, &link, offset("Docs"));
+  GdkRectangle rect;
+  gtk_text_view_get_iter_location(view, &link, &rect);
+  int x, y;
+  gtk_text_view_buffer_to_window_coords(view, GTK_TEXT_WINDOW_TEXT, rect.x, rect.y, &x, &y);
+  auto* release = gdk_event_new(GDK_BUTTON_RELEASE);
+  release->button.window = GDK_WINDOW(g_object_ref(gtk_text_view_get_window(view, GTK_TEXT_WINDOW_TEXT)));
+  release->button.button = 1;
+  release->button.x = x + rect.width / 2;
+  release->button.y = y + rect.height / 2;
+  bool prompted = false;
+  auto source = g_idle_add(+[](gpointer p) -> gboolean {
+    auto* windows = gtk_window_list_toplevels();
+    for (auto* item = windows; item; item = item->next) {
+      if (!GTK_IS_DIALOG(item->data)) continue;
+      *static_cast<bool*>(p) = !g_strcmp0(gtk_window_get_title(GTK_WINDOW(item->data)), "Open link in browser?");
+      gtk_dialog_response(GTK_DIALOG(item->data), GTK_RESPONSE_CANCEL);
+    }
+    g_list_free(windows);
+    return G_SOURCE_REMOVE;
+  }, &prompted);
+  g_signal_emit_by_name(view, "event-after", release);
+  gdk_event_free(release);
+  if (g_main_context_find_source_by_id(nullptr, source)) g_source_remove(source);
+  require(prompted, "Link click did not request confirmation");
+  auto* popup = gtk_menu_new();
+  g_object_ref_sink(popup);
+  chat.popup_offset = offset("echo");
+  g_signal_emit_by_name(chat.transcript, "populate-popup", popup);
+  auto* items = gtk_container_get_children(GTK_CONTAINER(popup));
+  int checked = 0;
+  for (auto* item = items; item; item = item->next) {
+    auto* menu_item = GTK_MENU_ITEM(item->data);
+    const auto* label = gtk_menu_item_get_label(menu_item);
+    if (!label) continue;
+    const bool code = !std::strcmp(label, "Copy code");
+    if (!code && std::strcmp(label, "Copy Markdown")) continue;
+    gtk_menu_item_activate(menu_item);
+    auto* value = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+    require(value && std::string(value) == (code ? "echo '<b>**literal**</b>'" : raw), "Incorrect copied text");
+    g_free(value);
+    ++checked;
+  }
+  g_list_free(items);
+  gtk_widget_destroy(popup);
+  g_object_unref(popup);
+  require(checked == 2, "Missing Markdown copy actions");
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chat.markdown), FALSE);
+  require(contents(chat.transcript).contains(raw) && chat.display.link(offset("Docs")).empty(), "Plain text failed");
+  gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chat.markdown), TRUE);
+  require(messages.back().text == raw && contents(chat.transcript) == text, "Rendering changed source");
+  for (const auto& large : {std::string(65537, '*'), std::string(60, '>') + " **deep**", std::string(5000, '\n')})
+    require(format_reply(large).text == large, "Markdown fallback lost source");
+  messages.clear();
+  chat.render();
+  chat.display.update_preview("**Hello** ", "**Hello** ");
+  chat.display.update_preview("**Hello** world", "world");
+  require(contents(chat.transcript).ends_with("Hello world"), "Lost space between streamed fragments");
+  chat.display.clear_preview();
+
+  // Split immediately before the close parenthesis. The second fragment
+  // contains no punctuation from the original formatting trigger list.
+  messages.push_back({"assistant", "[Keep](HTTP://example.org/keep)"});
+  chat.render();
+  const int history_link = contents(chat.transcript).find("Keep");
+  const int preview_link = gtk_text_buffer_get_char_count(buffer) + 10; // Assistant plus newline
+  const std::string open = "[Read](HtTpS://example.org/help";
+  chat.display.update_preview(open, open);
+  chat.display.update_preview(open + ")", ")");
+  g_usleep(210000);
+  chat.display.update_preview(open + ")", {});
+  require(contents(chat.transcript).ends_with("Read (HtTpS://example.org/help)") &&
+      chat.display.link(preview_link) == "HtTpS://example.org/help", "Split preview link inactive");
+  // A subsequent reference definition can change an earlier range.
+  chat.display.clear_preview();
+  chat.display.update_preview("[a][ref] [b](https://example.org/b)", "[a][ref] [b](https://example.org/b)");
+  const int old_link = preview_link + 9;
+  require(chat.display.link(old_link) == "https://example.org/b", "Missing provisional action");
+  const std::string definition = "\n\n[ref]: https://example.org/a";
+  g_usleep(210000);
+  chat.display.update_preview("[a][ref] [b](https://example.org/b)" + definition, definition);
+  require(chat.display.link(old_link) == "https://example.org/a", "Stale preview link after reformat");
+  chat.display.clear_preview();
+  require(chat.display.link(old_link).empty() && chat.display.link(history_link) == "HTTP://example.org/keep",
+      "Cancelling preview retained stale actions or lost history actions");
+
+  messages.clear();
+  std::string dense;
+  for (int i = 0; i < 1700; ++i) dense += "**x** ";
+  for (int i = 0; i < 5; ++i) messages.push_back({"assistant", dense});
+  int applied = 0;
+  const auto handler = g_signal_connect(buffer, "apply-tag", G_CALLBACK(+[](
+      GtkTextBuffer*, GtkTextTag*, GtkTextIter*, GtkTextIter*, gpointer data) {
+    ++*static_cast<int*>(data);
+  }), &applied);
+  chat.render();
+  g_signal_handler_disconnect(buffer, handler);
+  require(applied == 8192, "History formatting exceeded or missed the aggregate span limit");
+  messages.clear();
+  chat.render();
 }
 void edit(Chat& chat, const std::string& text) {
   gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(chat.input)), text.c_str(), text.size());
@@ -106,6 +254,7 @@ int main(int argc, char** argv) {
     chat.app = gtk_application_new("org.midnightbsd.ChatLifecycleTest", G_APPLICATION_NON_UNIQUE);
     require(g_application_register(G_APPLICATION(chat.app), nullptr, nullptr), "Application registration failed");
     chat.build();
+    check_markdown(chat);
     const auto conversation = chat.selected;
     chat.new_thread(true);
     require(chat.current()->temporary, "Missing temporary mode");
@@ -281,7 +430,7 @@ int main(int argc, char** argv) {
     std::ofstream(argv[2]).put('1');
     wait_for([&] { return !chat.cancellable; });
     require(contents(chat.transcript).ends_with("Assistant\nPartial reply completed\n\n") &&
-        load_threads(chat.history_path).front().messages.back().text == "Partial reply completed" &&
+        load_threads(chat.history_path).front().messages.back().text == "**Partial reply** completed" &&
         chat.model_stats.at("fixture").first_token_samples == 1, "Stream completion or timing failed");
     gtk_widget_destroy(chat.window);
     while (g_main_context_iteration(nullptr, FALSE)) {}

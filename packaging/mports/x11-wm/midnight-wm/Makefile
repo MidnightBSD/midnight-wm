@@ -11,6 +11,7 @@ LICENSE=	bsd2
 LICENSE_FILE=	${WRKSRC}/LICENSE
 
 LIB_DEPENDS=	libsoup-3.0.so:devel/libsoup3 \
+		libcmark.so:textproc/cmark \
 		libical.so:devel/libical \
 		libjson-glib-1.0.so:devel/json-glib \
 		libxcb-icccm.so:x11/xcb-util-wm \
