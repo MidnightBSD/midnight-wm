@@ -11,96 +11,165 @@
 .Sh DESCRIPTION
 .Nm
 provides saved conversations with an OpenAI-compatible chat endpoint.
-Select a saved server using the Server dropdown. Add server creates a named
-profile; Settings edits the selected profile, and Remove server deletes it
-after confirmation. Keep between 1 and 32 profiles. Each profile remembers its
-endpoint, optional bearer token, model, context and reply limits, request
-deadline, and tool settings. New profiles have authentication and tools disabled.
-Existing single-server settings migrate to the first profile on the next save.
-Switching preserves the current conversation and draft; subsequent requests
-send that conversation's context to the selected server. Switching is disabled
-while a request runs. Removing a server does not delete conversations.
-Choose Settings to configure an endpoint provider preset (Ollama, llama.cpp, LiteLLM,
-OpenAI, Mistral AI, Google AI (Gemini), Google Cloud Vertex AI, or Custom), HTTP or HTTPS
-base URL, port, optional bearer token, and context and reply token limits.
+Select a saved server using the Server dropdown.
+Add server creates a named profile; Settings edits the selected profile, and
+Remove server deletes it after confirmation.
+Keep between 1 and 32 profiles.
+Each profile remembers its endpoint, optional bearer token, model, context
+and reply limits, request deadline, and tool settings.
+New profiles have authentication and tools disabled.
+Existing single-server settings migrate to the first profile on the next
+save.
+Switching preserves the current conversation and draft.
+Review the destination before sharing context with the selected server.
+Switching is disabled while a request runs.
+Removing a server does not delete conversations.
+Choose Settings to configure an endpoint provider preset (Ollama, llama.cpp,
+LiteLLM, OpenAI, Mistral AI, Google AI (Gemini), Google Cloud Vertex AI, or
+Custom), HTTP or HTTPS base URL, port, optional bearer token, and context
+and reply token limits.
 The default endpoint is http://localhost/v1 on port 11434 (Ollama).
-For llama.cpp use port 8080; for LiteLLM use port 4000 with bearer token authentication;
-for OpenAI, Mistral AI, Google AI (Gemini), or Google Cloud Vertex AI use port 0 with an API key or bearer token.
+For llama.cpp use port 8080; for LiteLLM use port 4000 with bearer token
+authentication; for OpenAI, Mistral AI, Google AI (Gemini), or Google Cloud
+Vertex AI use port 0 with an API key or bearer token.
 Port zero preserves the URL port or the scheme default.
 Use Refresh models to populate the editable model dropdown from /v1/models.
-The base path defaults to /v1; /chat/completions is appended for chat requests.
+The base path defaults to /v1; /chat/completions is appended for chat
+requests.
 .Pp
 Select conversations on the left or create a new conversation.
 Control+Enter sends a message; Enter inserts a newline.
 Whitespace alone does not send a message or replace an unanswered message.
-Stop cancels a request. With an empty editor, Send / Retry retries the
-last unanswered message. Entering replacement text edits that pending message.
-Only one request runs at a time; conversations can be viewed while waiting.
+Stop cancels a request.
+With an empty editor, Send / Retry retries the last unanswered message.
+Entering replacement text edits that pending message.
+Only one request runs at a time.
+Before sending, retrying or compacting, review the destination.
+Send once authorizes one operation, including model calls required for the
+reply.
+Remember and send remembers the destination for the current conversation,
+server profile and model until the application exits or settings change.
+Tool requests require separate approval.
+.Pp
+Temporary chat keeps a conversation in memory until deletion or exit.
+Its transcript, title, summary and tool results are excluded from saved
+history.
+Servers may retain requests.
+Temporary chats count toward daily usage.
 .Pp
 Older complete turns are summarized automatically through the same endpoint
 when the estimated context reaches 80% of the input budget.
 Compaction targets 60%, or 40% past 95%, and keeps the newest complete turn
-when it fits. Tokens are estimated locally and conservatively: one per three
-ASCII letters or digits and one per other byte. When a llama.cpp server offers
-/tokenize beside /v1, a sample of the context is counted there before each
-request and the estimate is scaled to match. Large older turns are summarized
-in bounded fragments. A summary written for a larger context window is
-condensed before further turns merge into it. The status line shows progress
-while turns are summarized, and the summary records the model that wrote it.
+when it fits.
+Tokens are estimated locally and conservatively: one per three ASCII letters
+or digits and one per other byte.
+When a llama.cpp server offers /tokenize beside /v1, a sample of the context
+is counted there before each request and the estimate is scaled to match.
+Large older turns are summarized in bounded fragments.
+A summary written for a larger context window is condensed before further
+turns merge into it.
+The status line shows progress while turns are summarized, and the summary
+records the model that wrote it.
 Compact now summarizes older turns on demand, preserving the newest turn.
-Reply space and template overhead are reserved. The complete transcript is
-retained locally. Summaries can lose details. Reset context excludes earlier
-turns from future requests without deleting them from the transcript.
-The configured context size is a fallback and an upper bound. Before each reply
-or compaction, the app checks model metadata and, for conventional /v1 endpoints,
-Ollama's /api/ps context_length for the selected loaded model. Smaller reported
-limits apply automatically; reply space is reduced if necessary.
-Unsupported or unavailable discovery uses the configured size. Answers from a
-reachable server are cached for five minutes per server and model; saving
-settings or refreshing models probes again. The status line reports reply input/output token counts and throughput (tok/s)
-when available, along with the estimated tokens used, the limit, its source, and how tokens were counted.
-Choose Stats to open a session statistics window showing per-model reply counts,
-input/output/total tokens, and average tokens per second while the application is running.
-Model architecture maxima are not used as
-runtime allocations. OpenClaw agent targets may not report a backend limit;
-configure the usable capacity after accounting for gateway prompts and tools.
-This setting does not reconfigure the server.
+Reply space and template overhead are reserved.
+Generated summaries are labeled as untrusted background and included in user
+content.
+The full conversation remains visible locally.
+Summaries can lose details.
+Reset context excludes earlier turns from future requests without deleting
+them from the transcript.
+The configured context size is a fallback and an upper bound.
+Before each reply or compaction, the app checks model metadata and, for
+conventional /v1 endpoints, Ollama's /api/ps context_length for the selected
+loaded model.
+Smaller reported limits apply automatically; reply space is reduced if
+necessary.
+Unsupported or unavailable discovery uses the configured size.
+Answers from a reachable server are cached for five minutes per server and
+model; saving settings or refreshing models probes again.
+The status line reports reply input/output token counts and throughput
+(tok/s) when available, along with the estimated tokens used, the limit, its
+source, and how tokens were counted.
+Model architecture maxima are not used as runtime allocations.
+OpenClaw agent targets may not report a backend limit; configure the usable
+capacity after accounting for gateway prompts and tools.
+The context setting does not reconfigure the server.
+.Pp
+Choose Stats to open a session statistics window showing per-model reply
+counts, input/output/total tokens, summary counts, cost estimates and
+average tokens per second.
+Automatic and manual summaries, summary retries and intermediate tool rounds
+contribute to the totals.
+Summary requests do not count as user replies.
+.Pp
+Settings / Usage sets a daily token limit shared across profiles.
+Zero disables the limit.
+The counter survives restarts and resets at local midnight, independently of
+Reset stats.
+Chat estimates prompt overhead before each model request, reduces the reply
+allowance when needed, and stops if a request cannot fit.
+Usage comes from the server when available, with estimates for missing
+counts.
+Cancelled or failed requests without a usable response can incur provider
+charges.
+Provider bills may differ from the local estimate.
+.Pp
+Set input and output rates in USD per million tokens for the server profile.
+Leave both at zero to omit cost estimates.
+The estimate uses the rates at request time and excludes separate search
+fees, discounts and taxes.
 .Pp
 Responses are displayed as plain text after generation completes.
-The Tools settings tab optionally enables filename search, system information
-(OS, CPU, memory, disk space, process count and load),
-read-only mport (MidnightBSD), pkg (FreeBSD), or apt/dpkg (Debian/Ubuntu) package queries, and web search. All tools are disabled by default.
-A tool-capable model is required when enabled. File search returns readable
-indexed paths without reading contents. Package queries use the installed
-registry or cached index without updating either. A dedicated count tool returns
-the exact total; searches report exact totals before their limited previews.
-Search text is literal, not a wildcard. Web search supports Brave
-with an API key, or a configured SearXNG JSON search URL.
+The Tools settings tab optionally enables filename search, system
+information (OS, CPU, memory, disk space, process count and load), read-only
+mport (MidnightBSD), pkg (FreeBSD), or apt/dpkg (Debian/Ubuntu) package
+queries, and web search.
+All tools are disabled by default.
+A tool-capable model is required when enabled.
+File search returns readable indexed paths without reading contents.
+Package queries use the installed registry or cached index without updating
+either.
+A dedicated count tool returns the exact total; searches report exact totals
+before their limited previews.
+Search text is literal, not a wildcard.
+Web search supports Brave with an API key, or a configured SearXNG JSON
+search URL.
 .Pp
-Local tool results are sent to the configured model server. Web queries go to
-the selected search provider. When the conversation or its summary may contain
-local tool results, a dialog shows the query and asks
-to allow it, allow all further searches in that reply, or decline. Stop, the
-request deadline, and closing the window decline. A declined search is recorded
-in the transcript and the model is asked to answer from available results. Calls and result previews are saved in the
-transcript. Replies default to 12 rounds and 24 calls. Settings / Tools allows
-1–32 rounds and 1–64 calls per reply. Repeated identical searches refer to earlier
-results without executing again, and still count toward the limits.
-Settings / Connection sets a request deadline of 60–3600 seconds (default 900),
-including model exchanges and compaction.
-At the limit, the model is asked to state findings and unresolved questions
-from collected results with tools disabled.
-Further tool requests are ignored; collected results are preserved with a notice
-if the model provides no final answer.
-Output is
-bounded and explicitly truncated when needed to fit context. Stop also cancels
-tools. The application cannot execute arbitrary model-generated commands or
-install or remove packages.
-TLS certificates are verified by default; an optional PEM CA certificate file can
-be configured per server, or certificate validation can be ignored via the opt-in
-setting (insecure).
-Redirects are rejected, and environment proxies are not used. Authentication is omitted unless explicitly enabled.
-Tokens are stored in a private file, not encrypted; use HTTPS when appropriate.
+Approved local tool results are sent to the configured model server.
+Web queries go to the selected search provider.
+Review each requested tool, its arguments and destination, then allow it
+once or decline.
+A missing approval blocks execution.
+The transcript records tool results and declined requests.
+Replies default to 12 rounds and 24 calls.
+Settings / Tools allows 1–32 rounds and 1–64 calls per reply.
+Repeated identical searches refer to earlier results without executing
+again, and still count toward the limits.
+Settings / Connection sets a request deadline of 60–3600 seconds (default
+900), including model exchanges and compaction.
+At the tool limit, the model is asked to state findings and unresolved
+questions from collected results with tools disabled.
+Further tool requests are ignored; collected results are preserved with a
+notice if the model provides no final answer.
+Output is bounded and explicitly truncated when needed to fit context.
+Stop also cancels tools.
+The application cannot execute arbitrary model-generated commands or install
+or remove packages.
+TLS certificates are verified by default; an optional PEM CA certificate
+file can be configured per server, or certificate validation can be ignored
+via the opt-in setting (insecure).
+Enabling this option prompts for confirmation and a warning stays visible
+while the profile is selected.
+.Pp
+HTTP 429 pauses requests to the affected service in this session.
+Chat accepts Retry-After as seconds or an HTTP date, bounded to one second
+through 24 hours.
+A missing or invalid value defaults to 60 seconds.
+Retry manually after the indicated interval.
+Redirects are rejected, and environment proxies are not used.
+Authentication is omitted unless explicitly enabled.
+Tokens are stored in a private file, not encrypted; use HTTPS when
+appropriate.
 Saving a profile that sends a bearer token over http:// to a host other than
 loopback asks for confirmation first.
 .Sh FILES
@@ -108,15 +177,19 @@ loopback asks for confirmation first.
 .It Pa $XDG_CONFIG_HOME/midnightbsd-chat/settings.json
 Endpoint, model, authentication and token limits (mode 0600).
 .It Pa $XDG_DATA_HOME/midnightbsd-chat/conversations.json
-Conversation transcripts and summaries (mode 0600).
+Saved conversation transcripts and summaries (mode 0600).
+.It Pa $XDG_DATA_HOME/midnightbsd-chat/daily-usage.json
+Local date and aggregate token count only (mode 0600).
 .El
 .Pp
 XDG defaults are ~/.config and ~/.local/share.
 Invalid or insecure files are reported and preserved, not overwritten.
 Saved titles, summaries, messages and tool results are clamped to the same
-field limits that loading enforces, so history written by this program reloads.
-History is limited to 16 MiB and 1000 conversations; delete older conversations
-when the limit is reached. Responses are limited to 1 MiB.
+field limits that loading enforces, so history written by this program
+reloads.
+History is limited to 16 MiB and 1000 conversations; delete older
+conversations when the limit is reached.
+Responses are limited to 1 MiB.
 .Sh SEE ALSO
 .Xr midnight-wm 1 ,
 .Xr midnightbsd-search 1

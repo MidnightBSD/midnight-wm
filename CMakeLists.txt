@@ -13,7 +13,7 @@ include(GNUInstallDirs)
 pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
 pkg_check_modules(CHAT REQUIRED IMPORTED_TARGET libsoup-3.0 json-glib-1.0 sqlite3)
 
-add_library(midnight_chat src/chat_core.cpp src/chat_tools.cpp src/private_state.cpp)
+add_library(midnight_chat src/chat_core.cpp src/chat_rate_limit.cpp src/chat_tools.cpp src/private_state.cpp)
 target_include_directories(midnight_chat PUBLIC src)
 target_link_libraries(midnight_chat PUBLIC PkgConfig::CHAT Threads::Threads)
 target_compile_options(midnight_chat PRIVATE -Wall -Wextra -Wpedantic)

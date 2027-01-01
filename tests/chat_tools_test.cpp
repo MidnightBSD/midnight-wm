@@ -21,11 +21,12 @@ int main(int argc, char** argv) {
     s.model = argc > 4 ? argv[4] : "fixture-tools";
     s.system_information = s.package_queries = true;
     auto* cancel = g_cancellable_new();
+    const auto permit = [](const ToolUse&, bool) { return true; };
     Thread t; t.id = "b1f4a1c8-874f-42fb-ae1c-4eea2e33c81b";
     if (argc > 4) {
       t.messages.push_back({"user", "Use system_information to tell me the desktop OS and CPU. Also use mport_search with source installed and query curl to check installed curl packages. Do not guess; use both tools."});
       if (argc > 5) t.messages.back().text = "How many packages do I have installed on this system?";
-      t = complete(s, t, cancel);
+      t = complete(s, t, cancel, nullptr, permit);
       bool system = false, packages = false, counted = false;
       for (const auto& tool : t.messages.back().tools) {
         std::cout << tool.name << " " << tool.arguments << "\n" << tool.result << '\n';
@@ -140,6 +141,10 @@ int main(int argc, char** argv) {
     validate_tool_settings(s);
     const auto result = execute_tool(s, "web_search", R"({"query":"test & query"})", cancel);
     require(result.find("https://example.org/") != std::string::npos, "search HTTP transport");
+    auto throttled = s;
+    throttled.search_url.replace(throttled.search_url.rfind("/search"), 7, "/limited");
+    for (int attempt = 0; attempt < 2; ++attempt)
+      rejects([&] { execute_tool(throttled, "web_search", R"({"query":"limited"})", cancel); });
     const auto saved_url = s.search_url;
     s.search_url += "?bad=1"; rejects([&] { validate_tool_settings(s); }); s.search_url = saved_url;
     s.authenticate = true; s.token = "model-secret";
@@ -154,12 +159,12 @@ int main(int argc, char** argv) {
     require(loaded.tool_rounds == 17 && loaded.tool_calls == 40 && loaded.request_timeout == 1200, "Configured limits not saved");
     s.tool_rounds = 12; s.tool_calls = 24; s.request_timeout = 900;
     t.messages.push_back({"user", "Use tools"});
-    t = complete(s, t, cancel, nullptr, [](const std::string&) { return true; });
+    t = complete(s, t, cancel, nullptr, permit);
     require(t.messages.size() == 2 && t.messages.back().tools.size() == 2, "tool loop did not finish");
     save_threads(root / "history/threads.json", {t});
     const auto loaded_threads = load_threads(root / "history/threads.json");
     require(loaded_threads[0].messages[1].tools.size() == 2, "tool history lost");
-    t.messages.push_back({"user", "Follow up"}); t = complete(s, t, cancel);
+    t.messages.push_back({"user", "Follow up"}); t = complete(s, t, cancel, nullptr, permit);
     require(t.messages.back().text == "Verified tools", "follow-up tool history failed");
     // Older tool traces participate in compaction, while summaries cannot run tools.
     auto compacted = t;
@@ -170,19 +175,19 @@ int main(int argc, char** argv) {
     }
     compacted.messages.push_back({"user", "Continue"});
     s.context = 8192;
-    compacted = complete(s, compacted, cancel);
+    compacted = complete(s, compacted, cancel, nullptr, permit);
     require(compacted.compacted > 0, "Tool context was not compacted");
     Thread pending; pending.id = t.id; pending.messages.push_back({"user", "Use tools"});
     s.file_search = s.system_information = s.package_queries = s.web_search = false;
-    rejects([&] { complete(s, pending, cancel); });
+    rejects([&] { complete(s, pending, cancel, nullptr, permit); });
     s.web_search = true; s.context = 4096; s.model = "fixture-large";
-    auto limited = complete(s, pending, cancel);
+    auto limited = complete(s, pending, cancel, nullptr, permit);
     require(limited.messages.back().tools[0].result.find("truncated to fit context") != std::string::npos, "Large tool output not bounded to context");
     s.web_search = false; s.context = 32768;
     s.system_information = true;
     for (const auto* model : {"fixture-loop", "fixture-batch", "fixture-stubborn", "fixture-stubborn-text"}) {
       s.model = model;
-      auto bounded = complete(s, pending, cancel);
+      auto bounded = complete(s, pending, cancel, nullptr, permit);
       const auto& reply = bounded.messages.back().text;
       if (s.model == "fixture-stubborn") require(reply.find("did not provide a final answer") != std::string::npos, "Missing honest fallback for ignored tool_choice");
       else require(reply == (s.model == "fixture-stubborn-text" ? "Partial answer" : "Answer from collected results"), "Tool limit discarded final answer");
@@ -192,44 +197,46 @@ int main(int argc, char** argv) {
       // The allowance belongs to each reply, not the conversation.
       bounded.messages.push_back({"user", "Follow up"});
       s.model = "fixture-unknown";
-      bounded = complete(s, bounded, cancel);
+      bounded = complete(s, bounded, cancel, nullptr, permit);
       require(bounded.messages.back().text == "Verified tools", "Conversation failed after reaching tool limit");
     }
     s.tool_rounds = 2; s.tool_calls = 3; s.model = "fixture-custom";
-    auto custom = complete(s, pending, cancel);
+    auto custom = complete(s, pending, cancel, nullptr, permit);
     require(custom.messages.back().tools.size() == 2, "Custom round limit ignored");
     s.tool_rounds = 12; s.tool_calls = 5; s.model = "fixture-custom-calls";
-    custom = complete(s, pending, cancel);
+    custom = complete(s, pending, cancel, nullptr, permit);
     require(custom.messages.back().tools.size() == 5, "Custom call limit or partial batch ignored");
     s.tool_calls = 24;
     s.model = "fixture-unknown";
-    auto unknown = complete(s, pending, cancel);
+    auto unknown = complete(s, pending, cancel, nullptr, permit);
     require(unknown.messages.back().tools[0].result.find("Unknown or disabled") != std::string::npos, "unknown tool not rejected");
     s.web_search = true; s.model = "fixture-repeat";
-    auto repeated = complete(s, pending, cancel);
+    auto repeated = complete(s, pending, cancel, nullptr, permit);
     require(repeated.messages.back().tools.size() == 3 && repeated.messages.back().text == "Used existing search results", "Repeated search did not recover");
     // A web search after a local tool asks first; the search runs only when allowed.
     s.model = "fixture-confirm";
     std::vector<std::string> asked;
-    const auto allow = [&](const std::string& query) { asked.push_back(query); return true; };
-    const auto deny = [&](const std::string& query) { asked.push_back(query); return false; };
+    const auto allow = [&](const ToolUse& tool, bool local) {
+      asked.push_back(tool.name + (local ? ":local" : ""));
+      return true;
+    };
+    const auto deny = [&](const ToolUse& tool, bool local) { allow(tool, local); return false; };
     auto allowed = complete(s, pending, cancel, nullptr, allow);
-    require(asked == std::vector<std::string>{"fixture query"} && allowed.messages.back().tools.size() == 2 &&
-        allowed.messages.back().tools[1].result.find("https://example.org/") != std::string::npos &&
+    require(asked == std::vector<std::string>{"system_information", "web_search:local"} &&
+        allowed.messages.back().tools.at(1).result.find("https://example.org/") != std::string::npos &&
         allowed.messages.back().text == "Confirmed flow", "Allowed search did not run");
+    asked.clear();
     auto denied = complete(s, pending, cancel, nullptr, deny);
-    require(asked.size() == 2 && denied.messages.back().tools.size() == 2 &&
-        denied.messages.back().tools[1].result.find("declined by the user") != std::string::npos &&
-        denied.messages.back().text == "Confirmed flow", "Declined search was not recorded");
-    // The model goes straight to web search in the next reply. Restore a
-    // transcript with just the preceding local call, then compact or reset it.
+    require(asked == std::vector<std::string>{"system_information", "web_search"} &&
+        denied.messages.back().tools.at(0).result.starts_with("Tool declined") &&
+        denied.messages.back().tools.at(1).result.starts_with("Tool declined"), "Declined tools ran");
     auto prior = loaded_threads.at(0);
     prior.messages.back().tools.resize(1);
     prior.messages.push_back({"user", "Search for those details"});
     asked.clear();
     auto later = complete(s, prior, cancel, nullptr, deny);
-    require(asked == std::vector<std::string>{"fixture query"} &&
-        later.messages.back().tools.at(0).result.starts_with("Web search declined"), "Earlier local results lost consent");
+    require(asked == std::vector<std::string>{"web_search:local"} &&
+        later.messages.back().tools.at(0).result.starts_with("Tool declined"), "Earlier local results lost consent");
     auto unavailable = complete(s, prior, cancel);
     require(unavailable.messages.back().tools.at(0).result.find("confirmation is unavailable") != std::string::npos,
         "Missing confirmation handler allowed a search");
@@ -238,11 +245,11 @@ int main(int argc, char** argv) {
     prior.summary = "Earlier system information.";
     asked.clear();
     complete(s, prior, cancel, nullptr, deny);
-    require(asked == std::vector<std::string>{"fixture query"}, "Summary lost local tool consent");
+    require(asked == std::vector<std::string>{"web_search:local"}, "Summary lost local tool consent");
     prior.summary.clear();
     asked.clear();
-    complete(s, prior, cancel, nullptr, deny);
-    require(asked.empty(), "Reset context still prompted for old local results");
+    complete(s, prior, cancel, nullptr, allow);
+    require(asked == std::vector<std::string>{"web_search"}, "Reset context retained old local results");
     prior.messages.push_back({"assistant", "No local calls after reset."});
     prior.messages.push_back({"user", "A second question"});
     prior.messages.push_back({"assistant", "Second answer"});
@@ -251,8 +258,9 @@ int main(int argc, char** argv) {
     save_threads(root / "history/reset.json", {fresh});
     fresh = load_threads(root / "history/reset.json").at(0);
     fresh.messages.push_back({"user", "Search again"});
-    complete(s, fresh, cancel, nullptr, deny);
-    require(asked.empty(), "Compaction revived pre-reset tool results");
+    asked.clear();
+    complete(s, fresh, cancel, nullptr, allow);
+    require(asked == std::vector<std::string>{"web_search"}, "Compaction revived pre-reset tool results");
     g_cancellable_cancel(cancel); rejects([&] { execute_tool(s, "system_information", "{}", cancel); });
     g_object_unref(cancel);
     std::cout << "PASS: tool schemas, argument validation, native system data, read-only package queries, literal filename search, search HTTP, tool loop/history, disabled/unknown tools and limits\n";

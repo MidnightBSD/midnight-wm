@@ -23,6 +23,8 @@ struct Settings {
   std::string url{"http://localhost/v1"}, model, token;
   int port{11434}, context{8192}, reply{1024};
   int tool_rounds{12}, tool_calls{24}, request_timeout{900};
+  // USD per million tokens, in millionths of a dollar.
+  int input_price{}, output_price{};
   bool authenticate{};
   std::string tls_ca_file;
   bool ignore_tls_errors{};
@@ -61,6 +63,7 @@ struct ServerProfile {
 struct ServerProfiles {
   std::string selected;
   std::vector<ServerProfile> servers;
+  int daily_limit{};
 };
 ServerProfile new_server_profile(const std::string& name);
 ServerProfiles load_server_profiles(const std::filesystem::path& path);
@@ -79,6 +82,9 @@ struct Thread {
   std::vector<Message> messages;
   // First message included in the summary, excluding pre-reset history.
   std::size_t summary_start{};
+  // Per-session state, never written to the transcript.
+  bool temporary{};
+  std::string approved_destination;
 };
 bool has_message_text(std::string_view text);
 // Throw std::runtime_error on invalid input, storage, protocol or transport errors.
@@ -91,6 +97,11 @@ Settings load_settings(const std::filesystem::path& path);
 void save_settings(const std::filesystem::path& path, const Settings& settings);
 std::vector<Thread> load_threads(const std::filesystem::path& path);
 void save_threads(const std::filesystem::path& path, const std::vector<Thread>& threads);
+struct DailyBudget {
+  std::filesystem::path path;
+  int limit{}; // Across all profiles. Zero disables enforcement.
+  std::uint64_t used() const;
+};
 struct ContextInfo {
   int tokens{};
   std::string source;
@@ -98,12 +109,17 @@ struct ContextInfo {
   // were counted: the local estimate or the server's tokenizer.
   int used{};
   std::string tokenizer{"local estimate"};
-  int input_tokens{};
-  int output_tokens{};
+  std::uint64_t input_tokens{}, output_tokens{}, summary_tokens{};
+  std::size_t summaries{}, requests{};
+  double cost_usd{};
+  bool estimated{}, priced{};
   double tokens_per_second{};
 };
 struct ModelStats {
-  std::size_t replies{};
+  std::size_t replies{}, summaries{};
+  std::uint64_t summary_tokens{};
+  double cost_usd{};
+  bool estimated{}, priced{}, unpriced{};
   std::uint64_t input_tokens{};
   std::uint64_t output_tokens{};
   double tokens_per_second_sum{};
@@ -113,12 +129,18 @@ struct ModelStats {
     return tokens_per_second_samples ? tokens_per_second_sum / static_cast<double>(tokens_per_second_samples) : 0.0;
   }
 };
-inline void record_model_stats(std::map<std::string, ModelStats>& stats, const std::string& model, const ContextInfo& info) {
+inline void record_model_stats(std::map<std::string, ModelStats>& stats, const std::string& model, const ContextInfo& info, bool reply = true) {
   if (model.empty()) return;
   auto& entry = stats[model];
-  ++entry.replies;
-  if (info.input_tokens > 0) entry.input_tokens += static_cast<std::uint64_t>(info.input_tokens);
-  if (info.output_tokens > 0) entry.output_tokens += static_cast<std::uint64_t>(info.output_tokens);
+  if (reply) ++entry.replies;
+  entry.summaries += info.summaries;
+  entry.summary_tokens += info.summary_tokens;
+  entry.estimated |= info.estimated;
+  entry.priced |= info.priced;
+  entry.unpriced |= !info.priced;
+  entry.cost_usd += info.cost_usd;
+  entry.input_tokens += info.input_tokens;
+  entry.output_tokens += info.output_tokens;
   if (info.tokens_per_second > 0.0) {
     entry.tokens_per_second_sum += info.tokens_per_second;
     ++entry.tokens_per_second_samples;
@@ -139,11 +161,10 @@ std::size_t compaction_target(std::size_t used, std::size_t budget);
 // thread after each summarized turn.
 using Progress = std::function<void(std::size_t compacted, std::size_t total)>;
 Thread compact(const Settings& settings, Thread thread, GCancellable* cancel, ContextInfo* info = nullptr,
-    const Progress& progress = {});
+    const Progress& progress = {}, const DailyBudget* daily = nullptr);
 // Runs off the GTK thread. Updates a copy, committing summaries only on success.
-// Ask on the worker thread when local tool results may be in the conversation
-// or its summary. A missing callback or a false response blocks that search.
-using WebSearchConfirm = std::function<bool(const std::string& query)>;
+// Each model-requested tool requires explicit authorization before execution.
+using ToolConfirm = std::function<bool(const ToolUse& tool, bool has_local_results)>;
 Thread complete(const Settings& settings, Thread thread, GCancellable* cancel, ContextInfo* info = nullptr,
-    const WebSearchConfirm& confirm = {}, const Progress& progress = {});
+    const ToolConfirm& confirm = {}, const Progress& progress = {}, const DailyBudget* daily = nullptr);
 }

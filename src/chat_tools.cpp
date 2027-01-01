@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 #include "chat_tools.hpp"
+#include "chat_rate_limit.hpp"
 #include <json-glib/json-glib.h>
 #include <libsoup/soup.h>
 #include <sqlite3.h>
@@ -364,8 +365,10 @@ std::string pkg_packages(const std::string& query, bool installed, GCancellable*
 #endif
 std::string web(const Settings& settings, const std::string& query, GCancellable* cancel) {
   const bool brave = settings.search_provider == "brave";
+  const std::string service = brave ? "https://api.search.brave.com/res/v1/web/search" : settings.search_url;
+  check_rate_limit(service);
   auto* escaped = g_uri_escape_string(query.c_str(), nullptr, FALSE);
-  const std::string url = (brave ? "https://api.search.brave.com/res/v1/web/search" : settings.search_url) +
+  const std::string url = service +
       "?q=" + escaped + (brave ? "&count=5&text_decorations=false" : "&format=json&categories=general");
   g_free(escaped);
   Deadline deadline(cancel);
@@ -378,6 +381,7 @@ std::string web(const Settings& settings, const std::string& query, GCancellable
   if (brave) soup_message_headers_replace(soup_message_get_request_headers(message.get()), "X-Subscription-Token", settings.search_token.c_str());
   Object<GInputStream> stream{soup_session_send(session.get(), message.get(), deadline.token.get(), nullptr)};
   if (!stream) fail("Search connection failed, stopped or timed out.");
+  check_response_limit(service, message.get());
   const auto status = soup_message_get_status(message.get());
   if (status < 200 || status >= 300) fail("Search returned HTTP " + std::to_string(status) + ". Check provider settings and JSON API access.");
   std::string data; char buffer[4096];

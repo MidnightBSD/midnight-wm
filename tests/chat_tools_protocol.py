@@ -20,6 +20,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_GET(self):
+        if self.path.startswith('/limited?'):
+            seen.append(('limited',))
+            self.send_response(429)
+            self.send_header('Retry-After', '90')
+            self.end_headers()
+            return
         if self.path != '/search' and not self.path.startswith('/search?'):
             self.respond({'data': [], 'models': []})
             return
@@ -101,14 +107,14 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
     with tempfile.TemporaryDirectory(prefix='chat-tools-') as root:
         subprocess.run([sys.argv[1], 'http://127.0.0.1', str(server.server_port), root], check=True, timeout=45)
+    assert sum(row[0] == 'limited' for row in seen) == 1, 'web search retried during cooldown'
     summaries = [row[1] for row in seen if row[0] == 'chat' and row[1]['messages'][0]['content'].startswith('Summarize')]
     assert summaries and any('Tool system_information' in row['messages'][-1]['content'] for row in summaries)
     repeat_start = next(i for i, row in enumerate(seen) if row[0] == 'chat' and row[1]['model'] == 'fixture-repeat')
     repeat_end = next(i for i, row in enumerate(seen) if row[0] == 'chat' and row[1]['model'] == 'fixture-confirm')
     assert sum(row[0] == 'search' for row in seen[repeat_start:repeat_end]) == 1
     assert all(row[1] is None and row[2] is None for row in seen if row[0] == 'search')
-    # One approved search and two searches after reset (before and after
-    # compaction). The declined and unavailable cases must never reach search.
+    # Explicit approvals before and after reset. Declines never reach search.
     assert sum(row[0] == 'search' for row in seen[repeat_end:]) == 3, 'declined search must not reach the provider'
     schemas = next(row[1]['tools'] for row in seen if row[0] == 'chat' and 'tools' in row[1])
     assert {tool['function']['name'] for tool in schemas} in (
