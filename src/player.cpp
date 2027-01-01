@@ -9,6 +9,8 @@
 #include <gtk/gtk.h>
 
 #include <algorithm>
+#include <atomic>
+#include <unistd.h>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -45,10 +47,16 @@ struct MediaPlayer {
 
   GstElement* pipeline{};
   GstElement* video_sink{};
+  int media_fd{-1};
+  std::atomic<guintptr> overlay_xid{};
+  bool scanning{};
+  bool discard_scan{};
   guint bus_watch_id{};
   guint position_timer_id{};
 
   midnight::Playlist playlist;
+  std::size_t rendered_rows{};
+  std::optional<std::size_t> marked_row;
   bool playing{};
   bool paused{};
   bool muted{};
@@ -65,6 +73,14 @@ struct MediaPlayer {
 
   ~MediaPlayer() { cleanup_pipeline(); }
 
+  void reset_source() {
+    if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
+    if (media_fd >= 0) {
+      close(media_fd);
+      media_fd = -1;
+    }
+  }
+
   void cleanup_pipeline() {
     if (position_timer_id) {
       g_source_remove(position_timer_id);
@@ -75,7 +91,7 @@ struct MediaPlayer {
       bus_watch_id = 0;
     }
     if (pipeline) {
-      gst_element_set_state(pipeline, GST_STATE_NULL);
+      reset_source();
       gst_object_unref(pipeline);
       pipeline = nullptr;
       video_sink = nullptr;
@@ -88,17 +104,17 @@ struct MediaPlayer {
 
   void update_audio_card() {
     if (!audio_title || !audio_subtitle) return;
-    const auto cur = playlist.current_path();
-    const std::string fallback_name = cur ? shown(cur->filename().string()) : "No media loaded";
-    const std::string title = tag_title.empty() ? fallback_name : shown(tag_title);
+    const auto cur = playlist.current_file();
+    const std::string fallback_name = cur ? shown(cur->path.filename().string()) : "No media loaded";
+    const std::string title = tag_title.empty() ? fallback_name : tag_title;
     gtk_label_set_text(GTK_LABEL(audio_title), title.c_str());
     std::string sub;
-    if (!tag_artist.empty()) sub += shown(tag_artist);
+    if (!tag_artist.empty()) sub += tag_artist;
     if (!tag_album.empty()) {
       if (!sub.empty()) sub += " — ";
-      sub += shown(tag_album);
+      sub += tag_album;
     }
-    if (sub.empty() && cur) sub = shown(cur->parent_path().string());
+    if (sub.empty() && cur) sub = shown(cur->path.parent_path().string());
     gtk_label_set_text(GTK_LABEL(audio_subtitle), sub.c_str());
   }
 
@@ -109,7 +125,7 @@ struct MediaPlayer {
   }
 
   void update_controls() {
-    const bool has_track = playlist.current_path().has_value();
+    const bool has_track = (playlist.current_file() != nullptr);
     const bool has_many = playlist.items.size() > 1;
     if (play_button) {
       gtk_button_set_label(GTK_BUTTON(play_button), (playing && !paused) ? "Pause" : "Play");
@@ -121,16 +137,18 @@ struct MediaPlayer {
     if (seek_scale) gtk_widget_set_sensitive(seek_scale, has_track && duration_ns > 0);
   }
 
-  void rebuild_playlist_ui() {
+  void update_playlist_ui() {
     if (!playlist_box) return;
-    GList* children = gtk_container_get_children(GTK_CONTAINER(playlist_box));
-    for (GList* l = children; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
-    g_list_free(children);
-
-    for (std::size_t i = 0; i < playlist.items.size(); ++i) {
-      const auto& p = playlist.items[i];
-      const bool active = playlist.current && *playlist.current == i;
-      const std::string text = (active ? "▶ " : "") + shown(p.filename().string());
+    if (playlist.items.empty()) {
+      GList* children = gtk_container_get_children(GTK_CONTAINER(playlist_box));
+      for (GList* l = children; l; l = l->next) gtk_widget_destroy(GTK_WIDGET(l->data));
+      g_list_free(children);
+      rendered_rows = 0;
+      marked_row.reset();
+    }
+    for (; rendered_rows < playlist.items.size(); ++rendered_rows) {
+      const auto i = rendered_rows;
+      const auto text = shown(playlist.items[i].path.filename().string());
       auto* label = gtk_label_new(text.c_str());
       gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
       gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
@@ -142,9 +160,22 @@ struct MediaPlayer {
       gtk_container_add(GTK_CONTAINER(row), label);
       g_object_set_data(G_OBJECT(row), "idx", GSIZE_TO_POINTER(i));
       gtk_container_add(GTK_CONTAINER(playlist_box), row);
-      if (active) gtk_list_box_select_row(GTK_LIST_BOX(playlist_box), GTK_LIST_BOX_ROW(row));
+      gtk_widget_show_all(row);
     }
-    gtk_widget_show_all(playlist_box);
+    auto* box = GTK_LIST_BOX(playlist_box);
+    auto mark = [&](std::size_t index, bool active) {
+      auto* row = gtk_list_box_get_row_at_index(box, index);
+      auto* label = gtk_bin_get_child(GTK_BIN(row));
+      auto text = shown(playlist.items[index].path.filename().string());
+      if (active) text.insert(0, "▶ ");
+      gtk_label_set_text(GTK_LABEL(label), text.c_str());
+      if (active) gtk_list_box_select_row(box, row);
+    };
+    if (marked_row != playlist.current) {
+      if (marked_row) mark(*marked_row, false);
+      marked_row = playlist.current;
+      if (marked_row) mark(*marked_row, true);
+    }
     update_controls();
   }
 
@@ -170,6 +201,14 @@ struct MediaPlayer {
     }
     if (!video_widget) {
       video_widget = gtk_drawing_area_new();
+      g_signal_connect(video_widget, "realize", G_CALLBACK(+[](GtkWidget* widget, gpointer data) {
+        auto* win = gtk_widget_get_window(widget);
+        if (GDK_IS_X11_WINDOW(win))
+          static_cast<MediaPlayer*>(data)->overlay_xid = GDK_WINDOW_XID(win);
+      }), this);
+      g_signal_connect(video_widget, "unrealize", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+        static_cast<MediaPlayer*>(data)->overlay_xid = 0;
+      }), this);
     }
 
     GList* old = gtk_container_get_children(GTK_CONTAINER(video_container));
@@ -185,6 +224,8 @@ struct MediaPlayer {
     }), this);
     gtk_box_pack_start(GTK_BOX(video_container), video_widget, TRUE, TRUE, 0);
     gtk_widget_show(video_widget);
+    if (video_sink) g_object_unref(video_widget);  // Container owns the widget now.
+    else gtk_widget_realize(video_widget);
 
     g_object_set(pipeline, "volume", volume, "mute", muted ? TRUE : FALSE, nullptr);
 
@@ -193,13 +234,8 @@ struct MediaPlayer {
       gst_bus_set_sync_handler(bus, +[](GstBus*, GstMessage* msg, gpointer data) -> GstBusSyncReply {
         if (!gst_is_video_overlay_prepare_window_handle_message(msg)) return GST_BUS_PASS;
         auto* self = static_cast<MediaPlayer*>(data);
-        if (self->video_widget && gtk_widget_get_realized(self->video_widget)) {
-          GdkWindow* gdk_win = gtk_widget_get_window(self->video_widget);
-          if (GDK_IS_X11_WINDOW(gdk_win)) {
-            gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(GST_MESSAGE_SRC(msg)),
-                static_cast<guintptr>(GDK_WINDOW_XID(gdk_win)));
-          }
-        }
+        const auto xid = self->overlay_xid.load();
+        if (xid) gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(GST_MESSAGE_SRC(msg)), xid);
         gst_message_unref(msg);
         return GST_BUS_DROP;
       }, this, nullptr);
@@ -241,21 +277,21 @@ struct MediaPlayer {
         GstTagList* tags = nullptr;
         gst_message_parse_tag(msg, &tags);
         if (tags) {
-          gchar* val = nullptr;
-          if (gst_tag_list_get_string(tags, GST_TAG_TITLE, &val) && val) {
-            tag_title = val;
-            g_free(val);
-          }
-          if (gst_tag_list_get_string(tags, GST_TAG_ARTIST, &val) && val) {
-            tag_artist = val;
-            g_free(val);
-          }
-          if (gst_tag_list_get_string(tags, GST_TAG_ALBUM, &val) && val) {
-            tag_album = val;
-            g_free(val);
-          }
+          bool changed = false;
+          auto read_tag = [&](const char* name, std::string& dest) {
+            const GValue* value = gst_tag_list_get_value_index(tags, name, 0);
+            if (!value || !G_VALUE_HOLDS_STRING(value)) return;
+            auto text = midnight::media_tag(g_value_get_string(value));
+            if (dest != text) {
+              dest = std::move(text);
+              changed = true;
+            }
+          };
+          read_tag(GST_TAG_TITLE, tag_title);
+          read_tag(GST_TAG_ARTIST, tag_artist);
+          read_tag(GST_TAG_ALBUM, tag_album);
           gst_tag_list_unref(tags);
-          update_audio_card();
+          if (changed) update_audio_card();
         }
         break;
       }
@@ -296,45 +332,44 @@ struct MediaPlayer {
   }
 
   void play_current() {
-    const auto cur = playlist.current_path();
+    const auto cur = playlist.current_file();
     if (!cur) return;
     ensure_pipeline();
     if (!pipeline) return;
 
-    gst_element_set_state(pipeline, GST_STATE_NULL);
+    stop();
     tag_title.clear();
     tag_artist.clear();
     tag_album.clear();
     duration_ns = -1;
-    has_video = midnight::detect_media_kind(*cur) == midnight::MediaKind::video;
+    has_video = midnight::detect_media_kind(cur->path) == midnight::MediaKind::video;
     update_stage_view();
 
-    std::error_code ec;
-    const auto abs = std::filesystem::weakly_canonical(*cur, ec);
-    const auto& target = ec ? *cur : abs;
-    gchar* uri = g_filename_to_uri(target.c_str(), nullptr, nullptr);
-    if (!uri) {
-      set_status("Cannot open file URI.");
+    media_fd = midnight::open_media_file(*cur);
+    if (media_fd < 0) {
+      set_status("Cannot open media file. It may have changed.");
+      update_playlist_ui();
       return;
     }
-    g_object_set(pipeline, "uri", uri, nullptr);
-    g_free(uri);
+    // Keep the checked descriptor alive until filesrc has stopped. Using
+    // /dev/fd retains filesrc's random access for seeking and demuxing.
+    const auto uri = std::format("file:///dev/fd/{}", media_fd);
+    g_object_set(pipeline, "uri", uri.c_str(), nullptr);
 
     if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-      playing = false;
-      paused = false;
+      reset_source();
       set_status("Could not start playback. Check installed GStreamer codecs.");
     } else {
       playing = true;
       paused = false;
-      set_status("Playing: " + shown(cur->filename().string()));
-      if (window) gtk_window_set_title(GTK_WINDOW(window), (shown(cur->filename().string()) + " — Midnight Media Player").c_str());
+      set_status("Playing: " + shown(cur->path.filename().string()));
+      if (window) gtk_window_set_title(GTK_WINDOW(window), (shown(cur->path.filename().string()) + " — Midnight Media Player").c_str());
     }
-    rebuild_playlist_ui();
+    update_playlist_ui();
   }
 
   void toggle_play_pause() {
-    if (!playlist.current_path()) return;
+    if (!playlist.current_file()) return;
     if (!pipeline || (!playing && !paused)) {
       play_current();
       return;
@@ -343,7 +378,7 @@ struct MediaPlayer {
       gst_element_set_state(pipeline, GST_STATE_PLAYING);
       paused = false;
       playing = true;
-      if (auto cur = playlist.current_path()) set_status("Playing: " + shown(cur->filename().string()));
+      if (auto cur = playlist.current_file()) set_status("Playing: " + shown(cur->path.filename().string()));
     } else {
       gst_element_set_state(pipeline, GST_STATE_PAUSED);
       paused = true;
@@ -353,7 +388,7 @@ struct MediaPlayer {
   }
 
   void stop() {
-    if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
+    reset_source();
     playing = false;
     paused = false;
     duration_ns = -1;
@@ -391,29 +426,59 @@ struct MediaPlayer {
     else gtk_window_unfullscreen(GTK_WINDOW(window));
   }
 
-  void enqueue_paths(const std::vector<std::filesystem::path>& paths, bool replace = false) {
-    std::vector<std::filesystem::path> collected;
-    for (const auto& p : paths) {
-      auto items = midnight::collect_media_files(p);
-      collected.insert(collected.end(), items.begin(), items.end());
-    }
-    if (collected.empty()) {
-      set_status("No supported media files found.");
+  struct ScanJob {
+    std::vector<std::filesystem::path> paths;
+    std::size_t capacity;
+    midnight::MediaScan result;
+  };
+
+  void enqueue_paths(std::vector<std::filesystem::path> paths) {
+    const auto remaining = midnight::playlist_limit - playlist.items.size();
+    if (!remaining || paths.size() + pending_open.size() > remaining) {
+      set_status("Playlist limit reached. Open fewer files or clear the playlist.");
       return;
     }
-    if (replace) {
-      stop();
-      playlist.clear();
+    if (scanning) {
+      pending_open.insert(pending_open.end(), paths.begin(), paths.end());
+      return;
     }
-    const bool was_empty = !playlist.current_path().has_value();
-    const auto first = playlist.add_items(collected);
-    if (was_empty && first) {
-      playlist.select(*first);
-      play_current();
-    } else {
-      rebuild_playlist_ui();
-      set_status(std::format("Added {} item{} to playlist.", collected.size(), collected.size() == 1 ? "" : "s"));
+    if (paths.empty()) {
+      set_status("No local files found.");
+      return;
     }
+    scanning = true;
+    auto* scan = g_task_new(window, nullptr, +[](GObject* source, GAsyncResult* res, gpointer) {
+      auto* self = static_cast<MediaPlayer*>(g_object_get_data(source, "player"));
+      if (!self) return;
+      self->scanning = false;
+      auto& result = static_cast<ScanJob*>(g_task_get_task_data(G_TASK(res)))->result;
+      if (!self->discard_scan) {
+        const bool autoplay = self->playlist.items.empty();
+        if (!self->playlist.add_items(result.files)) {
+          self->set_status("No supported media files found.");
+        } else if (autoplay) {
+          self->play_current();
+        } else {
+          self->update_playlist_ui();
+          self->set_status(std::format("Added {} items to playlist.", result.files.size()));
+        }
+        if (result.truncated) self->set_status("Scan or playlist limit reached. Some files were skipped.");
+      }
+      self->discard_scan = false;
+      if (!self->pending_open.empty()) {
+        auto pending = std::move(self->pending_open);
+        self->pending_open.clear();
+        self->enqueue_paths(std::move(pending));
+      }
+    }, nullptr);
+    g_task_set_task_data(scan, new ScanJob{std::move(paths), remaining, {}},
+        +[](gpointer data) { delete static_cast<ScanJob*>(data); });
+    g_task_run_in_thread(scan, +[](GTask* task, gpointer, gpointer data, GCancellable*) {
+      auto& job = *static_cast<ScanJob*>(data);
+      job.result = midnight::collect_media_files(job.paths, job.capacity);
+      g_task_return_boolean(task, TRUE);
+    });
+    g_object_unref(scan);
   }
 
   void open_files_dialog(bool folder) {
@@ -442,12 +507,13 @@ struct MediaPlayer {
       std::vector<std::filesystem::path> chosen;
       for (GSList* l = list; l; l = l->next) {
         if (l->data) {
-          chosen.emplace_back(static_cast<const char*>(l->data));
+          if (chosen.size() <= midnight::playlist_limit)
+            chosen.emplace_back(static_cast<const char*>(l->data));
           g_free(l->data);
         }
       }
       g_slist_free(list);
-      enqueue_paths(chosen, !playing && !paused && playlist.items.empty());
+      enqueue_paths(std::move(chosen));
     }
     gtk_widget_destroy(dialog);
   }
@@ -458,12 +524,14 @@ struct MediaPlayer {
       return;
     }
     window = gtk_application_window_new(app);
+    g_object_set_data(G_OBJECT(window), "player", this);
     gtk_window_set_title(GTK_WINDOW(window), "Midnight Media Player");
     gtk_window_set_icon_name(GTK_WINDOW(window), "multimedia-player");
     gtk_window_set_default_size(GTK_WINDOW(window), 920, 600);
 
     g_signal_connect(window, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
       auto* self = static_cast<MediaPlayer*>(data);
+      g_object_set_data(G_OBJECT(self->window), "player", nullptr);
       self->cleanup_pipeline();
       self->window = nullptr;
     }), this);
@@ -500,17 +568,15 @@ struct MediaPlayer {
     gtk_drag_dest_set(window, GTK_DEST_DEFAULT_ALL, targets, 1, GDK_ACTION_COPY);
     g_signal_connect(window, "drag-data-received",
         G_CALLBACK(+[](GtkWidget*, GdkDragContext*, gint, gint, GtkSelectionData* sel, guint, guint, gpointer data) {
+      if (gtk_selection_data_get_length(sel) > 4 * 1024 * 1024) return;
       gchar** uris = gtk_selection_data_get_uris(sel);
       if (!uris) return;
       std::vector<std::filesystem::path> paths;
-      for (gchar** p = uris; *p; ++p) {
-        if (gchar* file = g_filename_from_uri(*p, nullptr, nullptr)) {
-          paths.emplace_back(file);
-          g_free(file);
-        }
+      for (gchar** p = uris; *p && paths.size() <= midnight::playlist_limit; ++p) {
+        if (auto file = midnight::local_media_uri(*p)) paths.push_back(std::move(*file));
       }
       g_strfreev(uris);
-      static_cast<MediaPlayer*>(data)->enqueue_paths(paths);
+      static_cast<MediaPlayer*>(data)->enqueue_paths(std::move(paths));
     }), this);
 
     auto* root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -536,8 +602,10 @@ struct MediaPlayer {
     g_signal_connect(clear_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
       auto* self = static_cast<MediaPlayer*>(d);
       self->stop();
+      self->discard_scan = self->scanning;
+      self->pending_open.clear();
       self->playlist.clear();
-      self->rebuild_playlist_ui();
+      self->update_playlist_ui();
       self->set_status("Playlist cleared.");
     }), this);
     gtk_box_pack_start(GTK_BOX(top_bar), clear_btn, FALSE, FALSE, 0);
@@ -676,18 +744,19 @@ struct MediaPlayer {
 
     gtk_widget_show_all(window);
     update_controls();
-
-    if (!pending_open.empty()) {
-      auto files = std::move(pending_open);
-      pending_open.clear();
-      enqueue_paths(files);
-    }
   }
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  // GApplication converts file URIs to GFiles and can discard the authority.
+  for (int i = 1; i < argc; ++i) {
+    if (g_ascii_strncasecmp(argv[i], "file:", 5) == 0 && !midnight::local_media_uri(argv[i])) {
+      g_printerr("Only local file URIs are supported.\n");
+      return 1;
+    }
+  }
   gst_init(&argc, &argv);
   auto* app = gtk_application_new("org.midnightbsd.Workspace.Player", G_APPLICATION_HANDLES_OPEN);
   MediaPlayer player;
@@ -700,18 +769,13 @@ int main(int argc, char** argv) {
   g_signal_connect(app, "open", G_CALLBACK(+[](GtkApplication*, GFile** files, gint n_files, gchar*, gpointer data) {
     auto* self = static_cast<MediaPlayer*>(data);
     std::vector<std::filesystem::path> paths;
-    for (gint i = 0; i < n_files; ++i) {
-      if (gchar* p = g_file_get_path(files[i])) {
-        paths.emplace_back(p);
-        g_free(p);
-      }
+    for (gint i = 0; i < n_files && paths.size() <= midnight::playlist_limit; ++i) {
+      gchar* uri = g_file_get_uri(files[i]);
+      if (auto file = midnight::local_media_uri(uri)) paths.push_back(std::move(*file));
+      g_free(uri);
     }
-    if (!self->window) {
-      self->pending_open = std::move(paths);
-      self->build_ui();
-    } else {
-      self->enqueue_paths(paths);
-    }
+    if (!self->window) self->build_ui();
+    self->enqueue_paths(std::move(paths));
   }), &player);
 
   const int status = g_application_run(G_APPLICATION(app), argc, argv);
