@@ -4,6 +4,7 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,7 @@ struct CalendarEntry {
   bool editable{false};
   bool variable{false};
   std::size_t line_index{0};
+  std::vector<std::size_t> continuations;
 };
 
 class CalendarStore {
@@ -38,7 +40,7 @@ class CalendarStore {
       const std::filesystem::path& user_file = default_user_calendar_path(),
       const std::filesystem::path& system_dir = "/usr/share/calendar");
 
-  std::expected<void, std::string> save() const;
+  std::expected<void, std::string> save();
 
   std::vector<CalendarEntry> entries_for_date(CalendarDate date) const;
   std::vector<int> marked_days_in_month(int year, int month) const;
@@ -57,6 +59,7 @@ class CalendarStore {
  private:
   std::filesystem::path user_file_;
   std::filesystem::path system_dir_{"/usr/share/calendar"};
+  std::optional<std::string> original_;
   std::vector<std::string> user_lines_;
   std::vector<CalendarEntry> entries_;
 

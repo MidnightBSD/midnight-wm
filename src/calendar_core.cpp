@@ -7,7 +7,11 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
-#include <fstream>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <set>
 #include <sstream>
 
@@ -95,7 +99,12 @@ std::string strip_c_comments(std::string_view text) {
   bool in_comment = false;
   for (std::size_t i = 0; i < text.size(); ++i) {
     if (!in_comment) {
-      if (i + 1 < text.size() && text[i] == '/' && text[i + 1] == '*') {
+      if (text.substr(i).starts_with("//") && (i == 0 || std::isspace(static_cast<unsigned char>(text[i - 1])))) {
+        const auto end = text.find('\n', i);
+        if (end == std::string_view::npos) break;
+        i = end;
+        out.push_back('\n');
+      } else if (text.substr(i).starts_with("/*")) {
         in_comment = true;
         ++i;
       } else {
@@ -152,21 +161,74 @@ std::optional<std::string> parse_include_name(std::string_view trimmed) {
   return std::nullopt;
 }
 
-std::expected<std::string, std::string> read_file_text(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return std::unexpected("Cannot open " + path.string());
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
+constexpr std::size_t max_file_bytes = 2 * 1024 * 1024;
+constexpr std::size_t max_lines = 65536;
+constexpr std::size_t max_spec_bytes = 256;
+
+struct Descriptor {
+  int fd;
+  ~Descriptor() { if (fd >= 0) close(fd); }
+};
+
+struct IncludeBudget {
+  std::size_t attempts = 256;
+  std::size_t bytes = 8 * 1024 * 1024;
+  std::size_t lines = max_lines;
+  std::set<std::filesystem::path> visited;
+};
+
+// Resolve relative to an already opened directory. In particular, locale
+// subdirectories are legal in calendar(1) includes, but escaping is not.
+std::expected<std::optional<std::string>, std::string> read_calendar(
+    int directory, const std::filesystem::path& name, std::size_t limit) {
+  Descriptor file{openat(directory, name.c_str(),
+      O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_RESOLVE_BENEATH | O_NOCTTY)};
+  if (file.fd < 0) {
+    if (errno == ENOENT) return std::nullopt;
+    return std::unexpected(std::strerror(errno));
+  }
+  struct stat st{};
+  if (fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode))
+    return std::unexpected("Expected a regular calendar file");
+  if (st.st_size < 0 || static_cast<std::size_t>(st.st_size) > limit)
+    return std::unexpected("Calendar file too large");
+  std::string text;
+  char buffer[8192];
+  for (;;) {
+    const auto n = read(file.fd, buffer, sizeof(buffer));
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return std::unexpected(std::strerror(errno));
+    if (n == 0) break;
+    if (text.size() + n > limit) return std::unexpected("Calendar file too large");
+    text.append(buffer, n);
+  }
+  if (text.find('\0') != std::string::npos) return std::unexpected("Binary calendar file");
+  return text;
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+  std::vector<std::string> lines;
+  std::istringstream input(text);
+  std::string line;
+  while (std::getline(input, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(std::move(line));
+    if (lines.size() > max_lines) break;
+  }
+  return lines;
+}
+
+bool safe_include(const std::filesystem::path& path) {
+  const auto& name = path.native();
+  return !path.empty() && !path.is_absolute() && name.find_first_of("\r\n<>\"") == std::string::npos &&
+      !name.contains('\0') && !name.contains("/*") &&
+      std::ranges::none_of(path, [](const auto& part) { return part == ".." || part == "."; });
 }
 
 void parse_lines_recursive(const std::vector<std::string>& lines, const std::string& source,
-                           bool editable, const std::filesystem::path& current_dir,
-                           const std::filesystem::path& user_dir,
-                           const std::filesystem::path& system_dir,
-                           std::set<std::filesystem::path>& visited, int depth,
-                           std::vector<CalendarEntry>& out) {
-  if (depth > 8) return;
+                           bool editable, const std::vector<std::filesystem::path>& roots,
+                           IncludeBudget& budget, int depth, std::vector<CalendarEntry>& out) {
+  std::optional<std::size_t> previous;
 
   // Reconstruct text to strip /* ... */ comments while preserving line indices.
   std::string joined;
@@ -183,32 +245,29 @@ void parse_lines_recursive(const std::vector<std::string>& lines, const std::str
     if (!line.empty() && line.back() == '\r') line.pop_back();
     const std::string trimmed = trim(line);
 
-    if (!trimmed.empty() && trimmed.front() == '#') {
-      if (const auto inc = parse_include_name(trimmed)) {
-        std::filesystem::path resolved;
-        for (const auto& base : {current_dir, user_dir, system_dir}) {
-          if (base.empty()) continue;
-          const auto candidate = base / *inc;
-          std::error_code ec;
-          if (std::filesystem::is_regular_file(candidate, ec)) {
-            resolved = std::filesystem::weakly_canonical(candidate, ec);
-            if (resolved.empty()) resolved = candidate;
-            break;
-          }
-        }
-        if (!resolved.empty() && !visited.contains(resolved)) {
-          visited.insert(resolved);
-          if (auto content = read_file_text(resolved)) {
-            std::vector<std::string> inc_lines;
-            std::istringstream iss(*content);
-            std::string l;
-            while (std::getline(iss, l)) {
-              if (!l.empty() && l.back() == '\r') l.pop_back();
-              inc_lines.push_back(std::move(l));
+    if (line.starts_with('#')) {
+      if (depth < 8 && budget.attempts && budget.bytes && budget.lines) {
+        if (const auto inc = parse_include_name(trimmed); inc && safe_include(*inc)) {
+          --budget.attempts;
+          for (const auto& base : roots) {
+            const auto candidate = base / *inc;
+            if (budget.visited.contains(candidate)) break;
+            Descriptor dir{open(base.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+            if (dir.fd < 0) continue;
+            auto content = read_calendar(dir.fd, *inc, std::min(max_file_bytes, budget.bytes));
+            if (!content) break;
+            if (!*content) continue;
+            budget.visited.insert(candidate);
+            budget.bytes -= (**content).size();
+            const auto included = split_lines(**content);
+            if (included.size() > budget.lines) {
+              budget.lines = 0;
+              break;
             }
-            parse_lines_recursive(inc_lines, resolved.filename().string(), false,
-                                  resolved.parent_path(), user_dir, system_dir,
-                                  visited, depth + 1, out);
+            budget.lines -= included.size();
+            parse_lines_recursive(included, candidate.filename().string(), false, roots,
+                                  budget, depth + 1, out);
+            break;
           }
         }
       }
@@ -221,9 +280,14 @@ void parse_lines_recursive(const std::vector<std::string>& lines, const std::str
       continue;
     }
 
-    // Continuation line (starts with tab or space)
-    if ((line.front() == '\t' || line.front() == ' ') && !out.empty()) {
-      out.back().description += "\n" + trimmed;
+    // calendar(1) only continues a preceding record in this file on a tab.
+    if (line.front() == '\t') {
+      if (previous) {
+        auto& entry = out[*previous];
+        entry.description += "\n" + trimmed;
+        entry.continuations.push_back(line_idx);
+        if (line != lines[line_idx]) entry.editable = false;
+      }
       ++line_idx;
       continue;
     }
@@ -233,6 +297,7 @@ void parse_lines_recursive(const std::vector<std::string>& lines, const std::str
       ++line_idx;
       continue;
     }
+    previous.reset();
     std::string spec = trim(std::string_view(line).substr(0, tab));
     std::string desc = trim(std::string_view(line).substr(tab + 1));
     if (spec.empty() || desc.empty()) {
@@ -240,16 +305,30 @@ void parse_lines_recursive(const std::vector<std::string>& lines, const std::str
       continue;
     }
     const bool variable = !spec.empty() && spec.back() == '*';
+    previous = out.size();
     out.push_back(CalendarEntry{
         .date_spec = std::move(spec),
         .description = std::move(desc),
         .source = source,
-        .editable = editable,
+        // Rewriting part of a block comment could expose hidden directives.
+        .editable = editable && line == lines[line_idx],
         .variable = variable,
         .line_index = line_idx,
+        .continuations = {},
     });
     ++line_idx;
   }
+}
+
+std::expected<std::string, std::string> event_line(std::string_view date_spec, std::string_view description) {
+  if (!is_valid_calendar_date_spec(date_spec)) return std::unexpected("Invalid calendar(1) date specification");
+  const auto desc = trim(description);
+  if (desc.empty() || description.contains('\0') || description.find_first_of("\r\n") != std::string_view::npos)
+    return std::unexpected("Description must be a non-empty single line");
+  auto line = trim(date_spec) + "\t" + desc;
+  if (strip_c_comments(line) != line)
+    return std::unexpected("Description contains a calendar(1) comment delimiter");
+  return line;
 }
 
 }  // namespace
@@ -283,6 +362,8 @@ std::string format_calendar_date_spec(int month, int day) {
 }
 
 bool matches_calendar_date(std::string_view date_spec, CalendarDate date) {
+  if (date_spec.size() > max_spec_bytes || date.year < 1 || date.year > 65535 ||
+      date.day < 1 || date.day > days_in_month(date.year, date.month)) return false;
   std::string spec = trim(date_spec);
   if (spec.empty()) return false;
   if (spec.back() == '*') spec.pop_back();
@@ -297,7 +378,7 @@ bool matches_calendar_date(std::string_view date_spec, CalendarDate date) {
       if (rest.front() != '+' && rest.front() != '-') return false;
       const int sign = rest.front() == '-' ? -1 : 1;
       const int val = parse_uint(trim(std::string_view(rest).substr(1)));
-      if (val < 0) return false;
+      if (val < 0 || val > 366) return false;
       offset = sign * val;
     }
     return add_days(western_easter(date.year), offset) == date;
@@ -341,7 +422,8 @@ bool matches_calendar_date(std::string_view date_spec, CalendarDate date) {
   // Space-separated "Jan 1" or "1 Jan"
   std::istringstream iss(spec);
   std::string a, b;
-  if (!(iss >> a >> b)) return false;
+  std::string extra;
+  if (!(iss >> a >> b) || (iss >> extra)) return false;
   int month = parse_month_name(a);
   int day = parse_uint(b);
   if (month < 1) {
@@ -353,13 +435,11 @@ bool matches_calendar_date(std::string_view date_spec, CalendarDate date) {
 }
 
 bool is_valid_calendar_date_spec(std::string_view spec) {
+  if (spec.size() > max_spec_bytes || spec.contains('\0') || spec.find_first_of("\t\n\r") != std::string_view::npos)
+    return false;
   std::string trimmed = trim(spec);
   if (trimmed.empty()) return false;
-  if (trimmed.find('\t') != std::string::npos || trimmed.find('\n') != std::string::npos ||
-      trimmed.find('\r') != std::string::npos) {
-    return false;
-  }
-  // Test against a leap year and common year to validate syntax.
+  // Test against a leap year.
   for (int m = 1; m <= 12; ++m) {
     const int dim = days_in_month(2024, m);
     for (int d = 1; d <= dim; ++d) {
@@ -379,10 +459,11 @@ std::vector<std::string> CalendarStore::list_system_calendars(const std::filesys
   std::vector<std::string> names;
   std::error_code ec;
   if (!std::filesystem::is_directory(system_dir, ec)) return names;
-  for (const auto& entry : std::filesystem::directory_iterator(system_dir, ec)) {
-    if (!entry.is_regular_file(ec)) continue;
+  for (std::filesystem::directory_iterator it(system_dir, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto& entry = *it;
+    if (!std::filesystem::is_regular_file(entry.symlink_status(ec))) continue;
     const std::string name = entry.path().filename().string();
-    if (name.starts_with("calendar.") && name != "calendar.all") {
+    if (name.starts_with("calendar.") && name != "calendar.all" && safe_include(name)) {
       names.push_back(name);
     }
   }
@@ -392,57 +473,77 @@ std::vector<std::string> CalendarStore::list_system_calendars(const std::filesys
 
 std::expected<void, std::string> CalendarStore::load(const std::filesystem::path& user_file,
                                                      const std::filesystem::path& system_dir) {
-  user_file_ = user_file;
-  system_dir_ = system_dir;
-  user_lines_.clear();
-  entries_.clear();
-
   std::error_code ec;
-  if (std::filesystem::exists(user_file_, ec)) {
-    auto text = read_file_text(user_file_);
+  auto path = std::filesystem::absolute(user_file, ec);
+  if (ec || path.filename().empty()) return std::unexpected("Invalid calendar path");
+  Descriptor dir{open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+  std::optional<std::string> original;
+  if (dir.fd < 0) {
+    if (errno != ENOENT) return std::unexpected(std::strerror(errno));
+  } else {
+    auto text = read_calendar(dir.fd, path.filename(), max_file_bytes);
     if (!text) return std::unexpected(text.error());
-    std::istringstream iss(*text);
-    std::string line;
-    while (std::getline(iss, line)) {
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      user_lines_.push_back(std::move(line));
-    }
+    original = std::move(*text);
   }
+  auto lines = original ? split_lines(*original) : std::vector<std::string>{};
+  if (lines.size() > max_lines) return std::unexpected("Too many calendar lines");
+  user_file_ = std::move(path);
+  system_dir_ = system_dir;
+  original_ = std::move(original);
+  user_lines_ = std::move(lines);
   reparse_loaded();
   return {};
 }
 
 void CalendarStore::reparse_loaded() {
   entries_.clear();
-  std::set<std::filesystem::path> visited;
-  std::error_code ec;
-  const auto canon = std::filesystem::weakly_canonical(user_file_, ec);
-  if (!canon.empty()) visited.insert(canon);
-  parse_lines_recursive(user_lines_, user_file_.filename().string(), true,
-                        user_file_.parent_path(), user_file_.parent_path(), system_dir_,
-                        visited, 0, entries_);
+  IncludeBudget budget;
+  budget.visited.insert(user_file_);
+  std::vector<std::filesystem::path> roots{user_file_.parent_path()};
+  if (system_dir_ == "/usr/share/calendar") roots.emplace_back("/usr/local/share/calendar");
+  roots.push_back(system_dir_);
+  parse_lines_recursive(user_lines_, user_file_.filename().string(), true, roots, budget, 0, entries_);
 }
 
-std::expected<void, std::string> CalendarStore::save() const {
-  std::error_code ec;
-  if (!user_file_.parent_path().empty()) {
-    std::filesystem::create_directories(user_file_.parent_path(), ec);
-    if (ec) return std::unexpected("Cannot create directory: " + ec.message());
+std::expected<void, std::string> CalendarStore::save() {
+  if (user_file_.empty()) return std::unexpected("No calendar loaded");
+  std::string text;
+  if (user_lines_.size() > max_lines) return std::unexpected("Too many calendar lines");
+  for (const auto& line : user_lines_) {
+    if (text.size() + line.size() + 1 > max_file_bytes) return std::unexpected("Calendar file too large");
+    text += line;
+    text += '\n';
   }
-  const std::filesystem::path tmp = user_file_.string() + ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out) return std::unexpected("Cannot write " + tmp.string());
-    for (const auto& line : user_lines_) {
-      out << line << '\n';
-    }
-    if (!out.good()) return std::unexpected("Write error on " + tmp.string());
+  const auto parent = user_file_.parent_path();
+  if (mkdir(parent.c_str(), 0700) != 0 && errno != EEXIST) return std::unexpected(std::strerror(errno));
+  Descriptor dir{open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+  if (dir.fd < 0) return std::unexpected(std::strerror(errno));
+  const auto name = user_file_.filename();
+  auto current = read_calendar(dir.fd, name, max_file_bytes);
+  if (!current || *current != original_)
+    return std::unexpected("Calendar changed or became inaccessible. Reload before saving.");
+  if (original_ && faccessat(dir.fd, name.c_str(), W_OK, 0) != 0)
+    return std::unexpected("Calendar is read-only");
+
+  char temporary[] = ".calendar.XXXXXXXX";
+  int fd = mkostempsat(dir.fd, temporary, 0, O_CLOEXEC);
+  if (fd < 0) return std::unexpected(std::strerror(errno));
+  std::size_t offset = 0;
+  int error = 0;
+  while (offset < text.size()) {
+    const auto n = write(fd, text.data() + offset, text.size() - offset);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { error = n < 0 ? errno : EIO; break; }
+    offset += n;
   }
-  std::filesystem::rename(tmp, user_file_, ec);
-  if (ec) {
-    std::filesystem::remove(tmp, ec);
-    return std::unexpected("Cannot replace " + user_file_.string());
+  if (!error && fsync(fd) != 0) error = errno;
+  if (close(fd) != 0 && !error) error = errno;
+  if (!error && renameat(dir.fd, temporary, dir.fd, name.c_str()) != 0) error = errno;
+  if (error) {
+    unlinkat(dir.fd, temporary, 0);
+    return std::unexpected(std::strerror(error));
   }
+  original_ = std::move(text);
   return {};
 }
 
@@ -469,13 +570,9 @@ std::vector<int> CalendarStore::marked_days_in_month(int year, int month) const 
 
 std::expected<void, std::string> CalendarStore::add_entry(std::string_view date_spec,
                                                           std::string_view description) {
-  const std::string spec = trim(date_spec);
-  const std::string desc = trim(description);
-  if (!is_valid_calendar_date_spec(spec)) return std::unexpected("Invalid calendar(1) date specification");
-  if (desc.empty() || desc.find('\n') != std::string::npos || desc.find('\r') != std::string::npos) {
-    return std::unexpected("Description must be a non-empty single line");
-  }
-  user_lines_.push_back(spec + "\t" + desc);
+  auto line = event_line(date_spec, description);
+  if (!line) return std::unexpected(line.error());
+  user_lines_.push_back(std::move(*line));
   reparse_loaded();
   return {};
 }
@@ -483,21 +580,27 @@ std::expected<void, std::string> CalendarStore::add_entry(std::string_view date_
 std::expected<void, std::string> CalendarStore::update_entry(std::size_t line_index,
                                                              std::string_view date_spec,
                                                              std::string_view description) {
-  if (line_index >= user_lines_.size()) return std::unexpected("Invalid entry index");
-  const std::string spec = trim(date_spec);
-  const std::string desc = trim(description);
-  if (!is_valid_calendar_date_spec(spec)) return std::unexpected("Invalid calendar(1) date specification");
-  if (desc.empty() || desc.find('\n') != std::string::npos || desc.find('\r') != std::string::npos) {
-    return std::unexpected("Description must be a non-empty single line");
-  }
-  user_lines_[line_index] = spec + "\t" + desc;
+  const auto entry = std::ranges::find_if(entries_, [&](const CalendarEntry& e) {
+    return e.editable && e.line_index == line_index;
+  });
+  if (entry == entries_.end()) return std::unexpected("Invalid entry index");
+  auto line = event_line(date_spec, description);
+  if (!line) return std::unexpected(line.error());
+  user_lines_[line_index] = std::move(*line);
   reparse_loaded();
   return {};
 }
 
 std::expected<void, std::string> CalendarStore::remove_entry(std::size_t line_index) {
-  if (line_index >= user_lines_.size()) return std::unexpected("Invalid entry index");
-  user_lines_.erase(user_lines_.begin() + static_cast<std::ptrdiff_t>(line_index));
+  const auto entry = std::ranges::find_if(entries_, [&](const CalendarEntry& e) {
+    return e.editable && e.line_index == line_index;
+  });
+  if (entry == entries_.end()) return std::unexpected("Invalid entry index");
+  std::size_t index = 0;
+  std::erase_if(user_lines_, [&](const std::string&) {
+    const auto current = index++;
+    return current == line_index || std::ranges::binary_search(entry->continuations, current);
+  });
   reparse_loaded();
   return {};
 }
@@ -506,18 +609,20 @@ bool CalendarStore::has_include(std::string_view name) const {
   const std::string target = "#include <" + std::string(name) + ">";
   const std::string target_q = "#include \"" + std::string(name) + "\"";
   return std::ranges::any_of(user_lines_, [&](const std::string& line) {
+    if (!line.starts_with('#')) return false;
     const std::string t = trim(line);
     return t == target || t == target_q;
   });
 }
 
 std::expected<void, std::string> CalendarStore::set_include(std::string_view name, bool enabled) {
-  if (name.empty() || name.find('/') != std::string::npos || name.find('\n') != std::string::npos) {
+  if (!safe_include(name) || name.find('/') != std::string::npos) {
     return std::unexpected("Invalid calendar include name");
   }
   const std::string target = "#include <" + std::string(name) + ">";
   const std::string target_q = "#include \"" + std::string(name) + "\"";
   std::erase_if(user_lines_, [&](const std::string& line) {
+    if (!line.starts_with('#')) return false;
     const std::string t = trim(line);
     return t == target || t == target_q;
   });
