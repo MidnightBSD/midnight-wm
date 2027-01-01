@@ -120,6 +120,16 @@ def key(keys):
     time.sleep(.15)
 def type_text(text):
     run('xdotool', 'type', '--clearmodifiers', '--', text)
+def check_blank_send():
+    before, count = threads(), len(server_requests)
+    type_text('   ')
+    key('Return')
+    key('ctrl+Return')
+    assert threads() == before, 'Whitespace changed the conversation'
+    assert len(server_requests) == count, 'Whitespace contacted the server'
+    key('ctrl+a')
+    key('BackSpace')
+
 def geometry(window):
     return {k: int(v) for k, v in (line.split('=') for line in run('xdotool', 'getwindowgeometry', '--shell', window).splitlines()) if k in ('X', 'Y', 'WIDTH', 'HEIGHT')}
 def focus_input(window):
@@ -151,6 +161,8 @@ try:
     run('import', '-window', 'root', str(root / 'models.png'))
     key('Escape')
     focus_input(window)
+    if server:
+        check_blank_send()
     type_text('My name is Robin. Greet me briefly.')
     key('ctrl+Return')
     if args.tools:
@@ -250,6 +262,15 @@ try:
         key('alt+t')
         time.sleep(.4)
         assert any(t['messages'][-1]['content'] == 'slow request' for t in threads())
+        focus_input(window)
+        check_blank_send()
+        # Empty input still explicitly retries the last unanswered message.
+        count = len(server_requests)
+        key('ctrl+Return')
+        until(lambda: any(body and body['messages'][-1]['content'] == 'slow request'
+                          for _, body in server_requests[count:]), 'empty retry missing')
+        key('alt+t')
+        time.sleep(.4)
         focus_input(window)
         type_text('Retry replacement')
         key('ctrl+Return')

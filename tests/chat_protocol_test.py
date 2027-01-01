@@ -125,6 +125,9 @@ try:
         env['MIDNIGHT_TEST_HTTPS_PORT'] = str(https_server.server_port)
         env['MIDNIGHT_TEST_HTTPS_CA'] = cert_path
         subprocess.run([sys.argv[1], 'http://127.0.0.1/v1', str(server.server_port), root], env=env, check=True, timeout=45)
+    assert not any(path.startswith('/blank/') for path, _, _ in requests), 'blank message contacted server'
+    assert any(body and 'messages' in body and body['messages'][-1]['content'] == '  \t海\n  '
+               for _, _, body in requests), 'message formatting changed'
     assert any(auth is None and body for _, auth, body in requests)
     assert any(auth == 'Bearer fixture-secret' and body for _, auth, body in requests)
     assert not any(path == '/leaked' for path, _, _ in requests)

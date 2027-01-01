@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace midnight::chat {
@@ -79,6 +80,7 @@ struct Thread {
   // First message included in the summary, excluding pre-reset history.
   std::size_t summary_start{};
 };
+bool has_message_text(std::string_view text);
 // Throw std::runtime_error on invalid input, storage, protocol or transport errors.
 std::string endpoint(const Settings& settings);
 // True when an enabled bearer token would travel over plain HTTP to a host
