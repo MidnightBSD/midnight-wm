@@ -47,7 +47,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assert body['model'] == 'second-model' and 'tools' not in body
         else:
             assert self.headers.get('Authorization') is None
-        server_requests.append((getattr(self.server, 'secondary', False), body))
+        with request_received:
+            server_requests.append((getattr(self.server, 'secondary', False), body))
+            request_received.notify_all()
     def do_GET(self):
         if self.path.startswith('/search'):
             search_requests.append(self.path)
@@ -83,6 +85,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server = None
 second_server = None
 server_requests = []
+request_received = threading.Condition()
 search_requests = []
 if not args.live:
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -121,12 +124,17 @@ def key(keys):
 def type_text(text):
     run('xdotool', 'type', '--clearmodifiers', '--', text)
 def check_blank_send():
-    before, count = threads(), len(server_requests)
+    before = threads()
+    with request_received:
+        count = len(server_requests)
     type_text('   ')
     key('Return')
     key('ctrl+Return')
+    # Allow GTK dispatch and local HTTP delivery to finish before clearing the input.
+    with request_received:
+        sent = request_received.wait_for(lambda: len(server_requests) != count, timeout=1.0)
+    assert not sent, 'Whitespace contacted the server'
     assert threads() == before, 'Whitespace changed the conversation'
-    assert len(server_requests) == count, 'Whitespace contacted the server'
     key('ctrl+a')
     key('BackSpace')
 
