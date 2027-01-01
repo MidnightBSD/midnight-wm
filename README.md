@@ -76,10 +76,18 @@ and [llama.cpp server API](https://github.com/ggml-org/llama.cpp/blob/master/too
 
 Conversations appear on the left. **Ctrl+Enter** sends; Enter adds a newline.
 **Stop** cancels generation. **Send / Retry** with an empty input retries an
-unanswered message. Replacement text edits that pending message.
+unanswered message. Replacement text edits that pending message. The **Retry**
+button beneath the message leaves any draft in the editor alone.
+
+Use **Regenerate** or **Edit and resend** below the latest answer. Chat keeps
+the current question and answer until the new reply succeeds. Use the arrows
+to choose which version goes into follow-up requests. Each turn can have up
+to 32 versions, including its tool results. **View versions** opens a read-only
+history for earlier turns. Retries use the usual permissions and budgets.
 
 **Markdown** formats assistant replies by default. Turn it off beside Stop
-to view the original text for this session. Right-click a completed reply to
+to view the original text for this session. **Copy code** above a formatted
+code block copies its contents without the Markdown fences. Right-click a completed reply to
 **Copy Markdown** or right-click formatted code to **Copy code**. User input
 and tool output stay literal. History and model requests keep the original
 Markdown. Chat supports CommonMark, simple strikethrough and rectangular

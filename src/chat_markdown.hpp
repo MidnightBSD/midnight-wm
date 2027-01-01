@@ -11,6 +11,7 @@ struct TextSpan {
   int begin, end;
   const char* style;
   std::string destination{};
+  std::string language{};
 };
 struct FormattedReply {
   std::string text;

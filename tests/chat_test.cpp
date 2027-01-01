@@ -94,6 +94,32 @@ int main(int argc, char** argv) {
     struct stat st{};
     require(stat((root / "data/threads.json").c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "History permissions");
     if (argc > 4) { g_object_unref(cancel); return 0; }
+    {
+      auto versions = restored.front();
+      versions.messages.back().tools.push_back({"id", "fixture", "{}", "first result"});
+      rejects([&] { versions.prepare_replacement("  "); });
+      versions.prepare_replacement("Revised question");
+      versions.messages.push_back({"assistant", "Second answer"});
+      versions.select_version(0);
+      versions.prepare_replacement("Third question");
+      versions.messages.push_back({"assistant", "Third answer"});
+      versions.select_version(1);
+      const auto path = root / "data/versions.json";
+      save_threads(path, {versions});
+      versions = load_threads(path).front();
+      require(versions.messages[14].text == "Revised question" && versions.messages.back().tools.empty(),
+          "Wrong prompt or tools for selected version");
+      versions.select_version(0);
+      require(versions.messages.back().tools.at(0).result == "first result", "Lost alternative tool result");
+      versions.select_version(2);
+      require(versions.messages.back().text == "Third answer", "Lost newest version");
+      versions.compacted = versions.messages.size();
+      rejects([&] { versions.select_version(1); });
+      rejects([&] { versions.prepare_replacement("Outside context"); });
+      versions.temporary = true;
+      save_threads(path, {versions});
+      require(load_threads(path).empty(), "Temporary alternatives saved");
+    }
     DailyBudget daily{root / "data/daily.json", 3000};
     auto priced = s;
     priced.input_price = 2000000; priced.output_price = 5000000;
