@@ -48,8 +48,35 @@ The viewer follows up to eight levels and 256 include directives,
 with a combined limit of 8 MiB and 65536 included lines.
 It shows the first 512 events per day and previews up to 4096 bytes
 of each description.
+.Sh IMPORTING ICALENDAR FILES
+Choose
+.Sy Import
+and select a local
+.Pa .ics
+file to preview reminders for the open calendar.
+Confirm to append them in one save or cancel to leave the calendar unchanged.
+The source file is never modified.
+Identical reminder lines are skipped, including duplicates in the same file.
 .Pp
-Options:
+One-time events use
+.Sy YYYY/MM/DD
+and simple yearly events use
+.Sy MM/DD ,
+which repeats every year without a start or end year.
+Simple daily and weekly rules with an explicit count of up to 366 are
+expanded into individual dates.
+The preview reports skipped cancellations, invalid events, and unsupported
+series, including those with exceptions or other recurrence rules.
+.Pp
+Each reminder appears on the start date.
+Times and zone labels are kept as text in the original time zone.
+A multi-day event shows its end in the reminder text.
+The importer flattens summaries, locations, and descriptions to one line.
+Alarms, attachments, and invitation responses are not imported.
+Import is a one-time copy and does not synchronize later changes.
+The input limit is 2 MiB, with at most 4096 events or generated reminders
+and 4096 bytes per converted description.
+.Sh OPTIONS
 .Bl -tag -width Ds
 .It Fl -version
 Print the version and exit.

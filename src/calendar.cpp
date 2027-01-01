@@ -8,6 +8,7 @@
 
 #include <ctime>
 #include <filesystem>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -179,7 +180,7 @@ struct CalendarApp {
         existing ? existing->date_spec.c_str()
                  : midnight::format_calendar_date_spec(date.month, date.day).c_str());
     gtk_widget_set_tooltip_text(date_entry,
-        "calendar(1) date format: MM/DD, */15, 05/MonLast, Easter, Jan 1, etc.");
+        "calendar(1) date format: YYYY/MM/DD, MM/DD, */15, 05/MonLast, Easter, Jan 1, etc.");
 
     auto* desc_entry = gtk_entry_new();
     gtk_entry_set_width_chars(GTK_ENTRY(desc_entry), 40);
@@ -227,6 +228,94 @@ struct CalendarApp {
     update_day_events();
     gtk_label_set_text(GTK_LABEL(status_label),
         (std::string("Saved to ") + midnight::sanitize_display_text(file_path.string())).c_str());
+  }
+
+  void import_icalendar(const std::filesystem::path& path) {
+    auto staged = store;
+    const auto plan = staged.import_icalendar(path);
+    if (!plan) {
+      fail(plan.error());
+      return;
+    }
+    const auto count = plan->lines.size();
+    auto* dialog = gtk_dialog_new_with_buttons("Review iCalendar Import", GTK_WINDOW(window),
+        GTK_DIALOG_MODAL, "_Cancel", GTK_RESPONSE_CANCEL, "_Import", GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_dialog_set_response_sensitive(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT, count > 0);
+    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 620, 400);
+    auto* area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(area), 12);
+    gtk_box_set_spacing(GTK_BOX(area), 8);
+
+    const auto target = "Add to " + midnight::sanitize_display_text(file_path.string());
+    auto* destination = gtk_label_new(target.c_str());
+    gtk_label_set_xalign(GTK_LABEL(destination), 0);
+    gtk_label_set_ellipsize(GTK_LABEL(destination), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_widget_set_tooltip_text(destination, target.c_str());
+    gtk_box_pack_start(GTK_BOX(area), destination, FALSE, FALSE, 0);
+    const auto counts = std::format("{} new    {} duplicates    {} cancelled    {} unsupported series    {} invalid",
+        count, plan->duplicates, plan->cancelled, plan->unsupported, plan->invalid);
+    auto* summary = gtk_label_new(counts.c_str());
+    gtk_label_set_xalign(GTK_LABEL(summary), 0);
+    gtk_box_pack_start(GTK_BOX(area), summary, FALSE, FALSE, 0);
+
+    auto* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    auto* preview = gtk_text_view_new();
+    gtk_text_view_set_editable(GTK_TEXT_VIEW(preview), FALSE);
+    gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(preview), FALSE);
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(preview), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(preview), GTK_WRAP_WORD_CHAR);
+    std::string text;
+    for (const auto& line : plan->lines) text += line + "\n";
+    if (text.empty()) text = "No new reminders to import.";
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(preview)), text.c_str(), -1);
+    gtk_container_add(GTK_CONTAINER(scroll), preview);
+    gtk_box_pack_start(GTK_BOX(area), scroll, TRUE, TRUE, 0);
+    auto* note = gtk_label_new("YYYY/MM/DD is a single date. MM/DD repeats every year.\n"
+                               "Times use the original time zone. Alarms and attachments are omitted.");
+    gtk_label_set_xalign(GTK_LABEL(note), 0);
+    gtk_box_pack_start(GTK_BOX(area), note, FALSE, FALSE, 0);
+    gtk_widget_show_all(dialog);
+    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    if (response != GTK_RESPONSE_ACCEPT || !count) return;
+
+    if (auto saved = staged.save(); !saved) {
+      fail(saved.error());
+      return;
+    }
+    store = std::move(staged);
+    update_month_marks();
+    update_day_events();
+    const auto message = std::format("Imported {} reminder{} into {}", count, count == 1 ? "" : "s",
+                                      midnight::sanitize_display_text(file_path.string()));
+    gtk_label_set_text(GTK_LABEL(status_label), message.c_str());
+  }
+
+  void choose_file(bool importing) {
+    auto* dialog = gtk_file_chooser_dialog_new(importing ? "Import iCalendar File" : "Open calendar(1) file",
+        GTK_WINDOW(window), GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL,
+        importing ? "_Review" : "_Open", GTK_RESPONSE_ACCEPT, nullptr);
+    if (importing) {
+      auto* filter = gtk_file_filter_new();
+      gtk_file_filter_set_name(filter, "iCalendar files (*.ics)");
+      gtk_file_filter_add_pattern(filter, "*.ics");
+      gtk_file_filter_add_pattern(filter, "*.ICS");
+      gtk_file_filter_add_mime_type(filter, "text/calendar");
+      gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+      auto* all = gtk_file_filter_new();
+      gtk_file_filter_set_name(all, "All files");
+      gtk_file_filter_add_pattern(all, "*");
+      gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), all);
+    }
+    gchar* path = nullptr;
+    if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
+      path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+    gtk_widget_destroy(dialog);
+    if (!path) return;
+    if (importing) import_icalendar(path);
+    else reload_file(path);
+    g_free(path);
   }
 
   void prompt_system_calendars() {
@@ -324,11 +413,14 @@ struct CalendarApp {
     auto* today_btn = gtk_button_new_with_mnemonic("_Today");
     auto* add_btn = gtk_button_new_with_mnemonic("_Add Event…");
     auto* includes_btn = gtk_button_new_with_mnemonic("_Calendars…");
+    auto* import_btn = gtk_button_new_with_mnemonic("_Import…");
+    gtk_widget_set_tooltip_text(import_btn, "Import an iCalendar (.ics) file");
     auto* open_btn = gtk_button_new_with_mnemonic("_Open…");
     auto* reload_btn = gtk_button_new_with_mnemonic("_Reload");
     gtk_box_pack_start(GTK_BOX(bar), today_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), add_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), includes_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), import_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(bar), reload_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(bar), open_btn, FALSE, FALSE, 0);
 
@@ -382,17 +474,10 @@ struct CalendarApp {
       self->reload_file(self->file_path);
     }), this);
     g_signal_connect(open_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
-      auto* self = static_cast<CalendarApp*>(data);
-      auto* dialog = gtk_file_chooser_dialog_new("Open calendar(1) file", GTK_WINDOW(self->window),
-          GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, nullptr);
-      if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
-        gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
-        if (path) {
-          self->reload_file(path);
-          g_free(path);
-        }
-      }
-      gtk_widget_destroy(dialog);
+      static_cast<CalendarApp*>(data)->choose_file(false);
+    }), this);
+    g_signal_connect(import_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer data) {
+      static_cast<CalendarApp*>(data)->choose_file(true);
     }), this);
 
     g_signal_connect(gtk_cal, "day-selected", G_CALLBACK(+[](GtkCalendar*, gpointer data) {

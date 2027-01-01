@@ -8,6 +8,9 @@ MidnightBSD. The current target is MidnightBSD 4.2 with Clang 19 and C++23.
 The build needs CMake, pkg-config, XCB (including icccm, keysyms, XFixes, and
 RandR, Xinerama), Cairo, Pango, GLib/GIO, GdkPixbuf, Garcon, and SQLite 3.
 The companion `midnightbsd-settings` application also needs GTK 3.
+`midnightbsd-calendar` uses GTK 3 and libical 3 (`devel/libical`) to import
+iCalendar files. Choose **Import…** in Calendar to preview the reminders
+before adding them to the open `calendar(1)` file.
 The separate `midnightbsd-system-monitor` application uses GTK 3, libutil,
 and libgeom.
 The `midnightbsd-session` launcher and XSMP tests also need libSM and libICE.

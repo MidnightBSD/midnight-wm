@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -141,7 +142,67 @@ int main() {
   if (!check(contents(path).starts_with(header + "05/25*\tEdited\n\tContinued\n") &&
              !contents(path).contains("Remove") && store.save(), "preserve directives and continuations")) return 1;
 
-#ifdef __MidnightBSD__
+  if (!check(is_valid_calendar_date_spec("2028/02/29") && !is_valid_calendar_date_spec("2027/02/29") &&
+             matches_calendar_date("2026/05/25", {2026, 5, 25}) &&
+             !matches_calendar_date("2026/05/25", {2027, 5, 25}), "one-time dates")) return 1;
+
+  const auto source = tmp_dir / "export.ics";
+  const std::string ics =
+      "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//MidnightBSD//Calendar Test//EN\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260525\r\nSUMMARY:One-time remi\r\n nder\r\n"
+      "DESCRIPTION:Line one\\n#include <unsafe>\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;TZID=America/New_York:20260525T093000\r\n"
+      "DTEND;TZID=America/New_York:20260525T103000\r\nSUMMARY:Meet\\, discuss\r\n"
+      "LOCATION:Room 3\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Alarm only\r\n"
+      "TRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20240525\r\nSUMMARY:Anniversary\r\n"
+      "RRULE:FREQ=YEARLY\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART:20260518T123000Z\r\nSUMMARY:Team call\r\n"
+      "RRULE:FREQ=WEEKLY;COUNT=2\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260526\r\nDTEND;VALUE=DATE:20260529\r\n"
+      "SUMMARY:Holiday\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260525\r\nSUMMARY:Skipped\r\n"
+      "RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260525\r\nSUMMARY:Cancelled\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\n"
+      "BEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20260230\r\nSUMMARY:Bad date\r\nEND:VEVENT\r\n"
+      "END:VCALENDAR\r\n";
+  std::ofstream(source, std::ios::binary) << ics;
+  const auto before = contents(path);
+  if (!check(!store.load(source) && store.user_file() == path, "cannot overwrite source as a local calendar")) return 1;
+  auto plan = store.import_icalendar(source);
+  if (!plan) std::cerr << plan.error() << '\n';
+  if (!check(plan && plan->lines.size() == 6 && plan->unsupported == 1 &&
+             plan->cancelled == 1 && plan->invalid == 1, "preview counts")) return 1;
+  if (!check(contents(path) == before && contents(source) == ics, "preview writes nothing")) return 1;
+  if (!check(store.save() && store.load(path), "save and reload import")) return 1;
+  const auto saved = contents(path);
+  if (!check(saved.starts_with(before) && saved.contains("2026/05/25\tOne-time reminder") &&
+             !saved.contains("\n#include <unsafe>") && !saved.contains("Alarm only") &&
+             saved.contains("09:30 America/New_York") && saved.contains("Meet, discuss @ Room 3") &&
+             saved.contains("05/25\tAnniversary") && saved.contains("2026/05/25\t12:30 UTC  Team call") &&
+             saved.contains("Through 2026/05/28") && !saved.contains("Skipped"), "converted reminder text")) return 1;
+  plan = store.import_icalendar(source);
+  if (!check(plan && plan->lines.empty() && plan->duplicates == 6, "repeat import is idempotent")) return 1;
+  std::ofstream(source) << "BEGIN:VCALENDAR\nVERSION:2.0\n"
+      "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260525\nSUMMARY:Annual\nRRULE:FREQ=YEARLY;BYMONTH=5;BYMONTHDAY=25\nEND:VEVENT\n"
+      "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260525\nSUMMARY:Annual\nRRULE:FREQ=YEARLY\nEND:VEVENT\n"
+      "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260526\nSUMMARY:First /* note */\\nSecond\nEND:VEVENT\n"
+      "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20260525\nSUMMARY:Excluded\nRRULE:FREQ=YEARLY\n"
+      "EXDATE;VALUE=DATE:20270525\nEND:VEVENT\nEND:VCALENDAR\n";
+  auto staged = store;
+  plan = staged.import_icalendar(source);
+  if (!check(plan && plan->lines.size() == 2 && plan->duplicates == 1 && plan->unsupported == 1 &&
+             !plan->lines[1].contains("/*") && !plan->lines[1].contains('\n'), "deduplicate and flatten events")) return 1;
+  std::ofstream(path, std::ios::app) << "06/01\tChanged while reviewing\n";
+  if (!check(!staged.save() && contents(path) == saved + "06/01\tChanged while reviewing\n",
+             "external edit during preview prevents import")) return 1;
+  std::ofstream(path) << saved;
+  std::ofstream(source) << "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Broken\n";
+  if (!check(!store.import_icalendar(source) && !store.import_icalendar(personal / "fifo") &&
+             !store.import_icalendar(personal / "link") && !store.import_icalendar(personal / "large") &&
+             contents(path) == saved, "reject unsafe or incomplete imports")) return 1;
+
+#if defined(__MidnightBSD__) || defined(__MidnightBSD_version)
   // Exercise the base utility's normal lookup, with no user calendar or cwd in scope.
   const auto cwd = std::filesystem::current_path();
   std::filesystem::current_path(home);
@@ -152,11 +213,18 @@ int main() {
   char line[512];
   while (fgets(line, sizeof(line), cli)) output += line;
   if (!check(pclose(cli) == 0, "calendar(1) exit")) return 1;
-  std::filesystem::current_path(cwd);
   for (const auto* marker : {"Edited", "Continued", "Indented", "Local include", "Last Monday",
-                             "Monthly", "Easter Monday", "Named month", "Orthodox Easter"}) {
+                             "Monthly", "Easter Monday", "Named month", "Orthodox Easter",
+                             "One-time reminder", "Anniversary", "Team call", "Meet, discuss"}) {
     if (!check(output.contains(marker), marker)) return 1;
   }
+  cli = popen("LC_ALL=C /usr/bin/calendar -t 25.05.2027 -W 0", "r");
+  if (!check(cli != nullptr, "launch calendar(1) next year")) return 1;
+  output.clear();
+  while (fgets(line, sizeof(line), cli)) output += line;
+  if (!check(pclose(cli) == 0 && output.contains("Anniversary") && !output.contains("One-time reminder") &&
+             !output.contains("Team call"), "calendar(1) respects year-specific imports")) return 1;
+  std::filesystem::current_path(cwd);
   std::cout << "calendar(1) interoperability passed\n";
 #endif
   std::filesystem::remove_all(tmp_dir, ec);
