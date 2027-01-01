@@ -28,6 +28,21 @@ for key, directory in [('HOME', 'home'), ('XDG_CONFIG_HOME', 'config'), ('XDG_CO
     (root / directory).mkdir(mode=0o700)
     env[key] = str(root / directory)
 
+markdown_reply = """## Hello Robin
+Here is **your plan** with `two` steps.
+
+1. Read the [guide](https://example.org/guide)
+2. Run the command
+
+```sh
+echo "Hello Robin"
+```
+
+| Step | Status |
+| --- | --- |
+| Build | Ready |
+| Test | Pending |"""
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -80,7 +95,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.respond({'choices': [{'message': {'content': None, 'tool_calls': [
                 {'id': 'web_test', 'type': 'function', 'function': {'name': 'web_search', 'arguments': '{"query":"Robin desktop"}'}}]}}]})
         else:
-            self.respond({'choices': [{'message': {'content': 'Hello Robin. This is a chat reply.'}}]})
+            self.respond({'choices': [{'message': {'content': markdown_reply}}]})
 
 server = None
 second_server = None
@@ -193,6 +208,9 @@ try:
         key('Return')  # Decline is the default response.
     until(lambda: threads() and len(threads()[0]['messages']) == 2, 'first response missing')
     first_id = threads()[0]['id']
+    if server:
+        assert threads()[0]['messages'][1]['content'] == markdown_reply
+        run('import', '-window', window, str(root / 'markdown.png'))
     if args.tools:
         tools_used = threads()[0]['messages'][1]['tools']
         assert tools_used[0]['name'] == 'system_information'
@@ -207,6 +225,9 @@ try:
         key('alt+a')  # Allow only this search.
     until(lambda: len(threads()[0]['messages']) == 4, 'context reply missing')
     assert 'Robin' in threads()[0]['messages'][-1]['content']
+    if server:
+        assert any(m['role'] == 'assistant' and m.get('content') == markdown_reply
+                   for _, body in server_requests if body for m in body['messages'])
     if args.tools:
         allowed, = threads()[0]['messages'][3]['tools']
         assert allowed['name'] == 'web_search' and 'declined' not in allowed['result']

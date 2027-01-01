@@ -1,0 +1,26 @@
+// Copyright (c) 2026 Lucas Holt
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+#include "chat_core.hpp"
+#include "chat_markdown.hpp"
+#include <gtk/gtk.h>
+
+namespace midnight::chat {
+class Transcript {
+  struct ReplyRange { int begin, end; std::size_t index; };
+  std::vector<ReplyRange> replies;
+  std::vector<TextSpan> actions;
+  GtkTextBuffer* buffer{};
+  int preview_start{};
+  gint64 next_update{};
+  bool markdown{true}, pending_format{};
+  void apply(TextSpan span, int base, bool interactive);
+public:
+  void init(GtkTextView* view);
+  void render(const Thread* thread, bool formatted);
+  void clear_preview();
+  void update_preview(const std::string& source, std::string_view delta);
+  std::string link(int offset) const;
+  void populate(GtkMenuShell* menu, const Thread& thread, int offset) const;
+};
+}

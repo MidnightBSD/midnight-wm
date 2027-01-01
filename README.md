@@ -43,10 +43,11 @@ starting a keyring here may prompt for its password when first used.
 ## AI chat companion
 
 Run `midnightbsd-chat` or choose **Midnight Chat** from Programs. This separate
-GTK 3 application provides plain-text chat with local or LAN OpenAI-compatible
+GTK 3 application provides chat with local or LAN OpenAI-compatible
 servers. Optional tools provide bounded, read-only information for a chat; there
 is no general-purpose command execution or autonomous agent. Building
-it requires `libsoup-3.0`, `json-glib-1.0`, and SQLite 3 in addition to GTK 3.
+it requires GTK 3, `libcmark` (`textproc/cmark`), `libsoup-3.0`, `json-glib-1.0`
+and SQLite 3.
 
 Use the **Server** selector to switch between saved local or LAN servers.
 **Add server** creates a named profile; **Settings** edits the selected profile,
@@ -76,6 +77,16 @@ and [llama.cpp server API](https://github.com/ggml-org/llama.cpp/blob/master/too
 Conversations appear on the left. **Ctrl+Enter** sends; Enter adds a newline.
 **Stop** cancels generation. **Send / Retry** with an empty input retries an
 unanswered message. Replacement text edits that pending message.
+
+**Markdown** formats assistant replies by default. Turn it off beside Stop
+to view the original text for this session. Right-click a completed reply to
+**Copy Markdown** or right-click formatted code to **Copy code**. User input
+and tool output stay literal. History and model requests keep the original
+Markdown. Chat supports CommonMark, simple strikethrough and rectangular
+pipe tables with plain-text cells. Very large, complex or older replies can
+fall back to plain text. HTML stays literal and images are never downloaded.
+Select an underlined HTTP or HTTPS link to review the destination before
+opening it in your browser.
 
 Replies stream into the transcript by default. If a server rejects streaming
 or usage reporting, turn off **Settings → Connection → Stream replies as they arrive**
