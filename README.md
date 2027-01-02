@@ -203,7 +203,7 @@ preserving the transcript. Very large individual turns produce an error
 instead of being silently truncated.
 
 **Settings → Workspace** selects a trusted project folder per server. File
-access and commands have separate controls. Each call requires approval.
+access, edits and commands have separate controls. Each call requires approval.
 Review the arguments and destination before sharing local data. Expand
 a recent workspace tool in the transcript to see its arguments and result.
 
@@ -212,6 +212,21 @@ a recent workspace tool in the transcript to see its arguments and result.
   and multi-link files are excluded from reads. Reads accept UTF-8 files up to
   256 KiB and an optional starting line. Literal searches scan up to 64 files
   in one directory. Listings and searches examine up to 512 directory entries.
+- **Allow new files and patches after diff review** enables two tools without
+  enabling commands. `write_file` creates a private UTF-8 file in an existing
+  directory and refuses overwrites. `apply_patch` replaces exactly one literal
+  match of `old_text` with `new_text`. Approve the local read to prepare a
+  patch, then inspect the affected lines and choose **Apply changes** to write
+  to disk. The diff stays local. Tool arguments and the outcome enter the chat.
+  Declining the diff leaves the file unchanged.
+- Edits require a user-owned parent directory and user-owned writable files
+  without group or other write access. Hidden paths, links, root and files
+  with special permission bits are excluded. Each call has a 4 KiB JSON
+  argument limit. Changes use a staged file and preserve regular permission
+  bits on replacement. Extended attributes and ACLs may change. Avoid
+  concurrent writers. Chat rechecks the original before replacing it.
+  Approved writes persist even in temporary chats. Full shell access can
+  change files independently of this editing control.
 - Read-only diagnostics accept exactly `pwd`, `id`, `uptime`, `uname -a` or
   `df -h` and invoke the system binaries directly.
 - Full command access enables `run_shell_command` through `/bin/sh -c`,

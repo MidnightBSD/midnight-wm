@@ -421,7 +421,7 @@ struct Chat {
     } else message("Exported the selected messages without tool traces or alternate replies.");
   }
   // Keep long endpoints and untrusted arguments readable inside the screen.
-  GtkWidget* permission_dialog(const char* title, const std::string& details) {
+  GtkWidget* permission_dialog(const char* title, const std::string& details, const std::string& diff = {}) {
     auto* d = gtk_dialog_new_with_buttons(title, GTK_WINDOW(window), GTK_DIALOG_MODAL,
         "_Decline", GTK_RESPONSE_CANCEL, nullptr);
     gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_CANCEL);
@@ -431,7 +431,26 @@ struct Chat {
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), details.c_str(), -1);
     auto* area = scroll(view);
-    gtk_widget_set_size_request(area, 490, 190);
+    if (!diff.empty()) {
+      gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
+      auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+      GdkRGBA plus{0.15, 0.76, 0.29, 0.25}, minus{0.93, 0.17, 0.18, 0.25};
+      auto* added = gtk_text_buffer_create_tag(buffer, "added", "paragraph-background-rgba", &plus, nullptr);
+      auto* removed = gtk_text_buffer_create_tag(buffer, "removed", "paragraph-background-rgba", &minus, nullptr);
+      GtkTextIter end;
+      gtk_text_buffer_get_end_iter(buffer, &end);
+      gtk_text_buffer_insert(buffer, &end, "\n\n", 2);
+      std::string_view lines(diff);
+      while (!lines.empty()) {
+        auto line = lines.substr(0, lines.find('\n'));
+        auto* tag = line.starts_with('+') ? added : line.starts_with('-') ? removed : nullptr;
+        if (tag) gtk_text_buffer_insert_with_tags(buffer, &end, line.data(), line.size(), tag, nullptr);
+        else gtk_text_buffer_insert(buffer, &end, line.data(), line.size());
+        gtk_text_buffer_insert(buffer, &end, "\n", 1);
+        lines.remove_prefix(std::min(lines.size(), line.size() + 1));
+      }
+    }
+    gtk_widget_set_size_request(area, diff.empty() ? 490 : 620, diff.empty() ? 190 : 400);
     gtk_container_set_border_width(GTK_CONTAINER(area), 10);
     gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(d))), area);
     gtk_widget_show_all(area);
@@ -477,18 +496,20 @@ struct Chat {
       if (local) details += "\nThis query may contain earlier local tool results.";
       details += "\n";
     }
-    details += "Results will be sent to " + midnight::sanitize_display_text(endpoint(s)) +
-        "\n\nArguments\n" + midnight::sanitize_display_text(tool.arguments);
+    details += "Results will be sent to " + midnight::sanitize_display_text(endpoint(s));
+    if (tool.diff.empty()) details += "\n\nArguments\n" + midnight::sanitize_display_text(tool.arguments);
+    else details += "\nReview all changes below. Applying writes to disk immediately, even in a temporary chat.";
     struct Ask {
-      Chat* self; GCancellable* cancel; bool web; std::string details;
+      Chat* self; GCancellable* cancel; bool web; std::string details, diff;
       std::mutex mutex; std::condition_variable wake; bool done{}, allowed{};
-    } ask{this, cancel, web, std::move(details), {}, {}, false, false};
+    } ask{this, cancel, web, std::move(details), tool.diff, {}, {}, false, false};
     g_main_context_invoke(nullptr, +[](gpointer p) -> gboolean {
       auto& a = *static_cast<Ask*>(p);
       int response = GTK_RESPONSE_CANCEL;
       if (a.self->window && !g_cancellable_is_cancelled(a.cancel)) {
-        auto* d = a.self->permission_dialog(a.web ? "Allow web search?" : "Allow local tool?", a.details);
-        gtk_dialog_add_button(GTK_DIALOG(d), "_Allow once", GTK_RESPONSE_OK);
+        const char* title = !a.diff.empty() ? "Review file changes" : a.web ? "Allow web search?" : "Allow local tool?";
+        auto* d = a.self->permission_dialog(title, a.details, a.diff);
+        gtk_dialog_add_button(GTK_DIALOG(d), a.diff.empty() ? "_Allow once" : "_Apply changes", GTK_RESPONSE_OK);
         gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_CANCEL);
         const gulong handler = g_cancellable_connect(a.cancel, G_CALLBACK(+[](GCancellable*, gpointer dialog) {
           gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
@@ -1136,6 +1157,9 @@ struct Chat {
     auto* reads = gtk_check_button_new_with_label("Allow directory listings, file reads and text searches");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(reads), initial.workspace_files);
     pack(reads);
+    auto* edits = gtk_check_button_new_with_label("Allow new files and patches after diff review");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(edits), initial.workspace_edits);
+    pack(edits);
     auto* commands = gtk_combo_box_text_new();
     accessible(commands, "Command access");
     for (auto* item : {"Commands disabled", "Read-only diagnostics", "Ask before each shell or Git command"})
@@ -1180,6 +1204,7 @@ struct Chat {
         next.system_information = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(system));
         next.workspace = gtk_entry_get_text(GTK_ENTRY(folder));
         next.workspace_files = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(reads));
+        next.workspace_edits = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(edits));
         next.command_mode = gtk_combo_box_get_active(GTK_COMBO_BOX(commands));
         next.man_page = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(manual));
         next.package_queries = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(packages));
