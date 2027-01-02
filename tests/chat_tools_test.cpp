@@ -217,6 +217,18 @@ int main(int argc, char** argv) {
         "Temporary chat failed to run a diagnostic through a workspace alias");
     const auto skipped = complete(diagnostic, pending, cancel);
     require(skipped.messages.back().tools.at(0).result.contains("unavailable"), "Missing approval ran diagnostic");
+    auto project = new_project("Fixture", root);
+    project.reads = true;
+    ServerProfiles project_profiles;
+    project_profiles.projects.push_back(project);
+    std::ofstream(root / "example.txt") << "project fixture\n";
+    auto bound = project_profiles.for_conversation(s, project.id);
+    bound.model = "fixture-project";
+    rejects([&] { complete(bound, pending, cancel, nullptr, permit); });
+    temporary.project_id = project.id;
+    rejects([&] { complete(s, temporary, cancel, nullptr, permit); });
+    const auto scoped = complete(bound, temporary, cancel, nullptr, permit);
+    require(scoped.messages.back().tools.at(0).result == "project fixture\n", "Scoped model call failed");
     manual.model = "fixture-manual";
     manual.url = s.url;
     manual.token = s.token;

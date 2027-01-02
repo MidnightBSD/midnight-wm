@@ -74,8 +74,34 @@ if Brave is selected. **Refresh models** fills the editable model dropdown from
 is unavailable. The protocol follows the [Ollama compatibility API](https://docs.ollama.com/api/openai-compatibility)
 and [llama.cpp server API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 
-Use **Search all chats** (**Ctrl+Shift+F**) to find titles, messages and tool
-results across conversations, including archived and temporary chats. Clearing
+**Projects.** Open the **No project** dropdown above **New conversation**
+and choose **New project…**. Name the project, choose its directory and
+enable file reads or reviewed edits as needed. Both start off. Use the
+**…** button beside the dropdown to rename a project, change its permissions
+or disconnect it. Each project has a separate conversation list, including
+temporary chats and branches. Switching projects keeps each draft and its
+attachments with its conversation. Existing chats stay in **No project**.
+
+A project binds to one resolved directory. Choose separate folders for
+different projects. Nested and duplicate roots are rejected. Chat checks
+the directory identity before accessing files. If the folder is replaced,
+review the path and save the project permissions to confirm the replacement.
+Removing a project leaves its files untouched and keeps its conversations
+under a disconnected entry for viewing, export or deletion.
+
+The project sandbox limits Chat's file tools and attachments. Read permission
+enables listing, search, reads and attachments inside the directory. Edit
+permission enables creation and reviewed patches, with a separate local read
+approval to prepare a patch. Revoking read permission clears queued attachments.
+Each tool call still requires approval. Projects disable shell commands, Git
+helpers and other server tools because they can reach outside the folder.
+**No project** retains the server's own tool settings, including any unrestricted
+command access. This isolation applies to Chat's tools. It does not restrict
+other applications or prevent the selected model server from retaining approved
+content. Server profiles, saved prompts and usage counters remain shared.
+
+Use **Ctrl+Shift+F** to find titles, messages and tool results in the selected
+project or unassigned list, including archived and temporary chats. Clearing
 the search returns to the active or archived list. Use **Manage** to rename,
 pin, archive or restore the selected conversation. Pinned chats appear first.
 Archiving keeps the transcript on disk. Temporary chats stay in memory.
@@ -202,7 +228,7 @@ Summaries can lose details. Original messages remain visible in the conversation
 preserving the transcript. Very large individual turns produce an error
 instead of being silently truncated.
 
-**Settings → Workspace** selects a trusted project folder per server. File
+**Settings → Workspace** selects a working folder per server for **No project**. File
 access, edits and commands have separate controls. Each call requires approval.
 The configured folder can use a symlink such as `/home` on MidnightBSD.
 Chat shows the resolved directory when asking for approval and cancels the

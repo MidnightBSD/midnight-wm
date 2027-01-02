@@ -14,6 +14,8 @@ struct ToolPaths {
   std::string apt_cache{"/usr/bin/apt-cache"};
   std::string pkg{"/usr/local/sbin/pkg"};
 };
+// Returns an owned descriptor for a regular file beneath the bound project.
+int open_project_attachment(const Project&, const std::filesystem::path&);
 bool workspace_tool(const std::string& name);
 std::string run_workspace_tool(const Settings&, const ToolUse&, GCancellable*, const ToolConfirm&, bool local);
 void validate_workspace(const Settings&);

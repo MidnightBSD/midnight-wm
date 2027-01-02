@@ -688,6 +688,80 @@ int main(int argc, char** argv) {
     finish();
     chat.file_action(true);
     require(chat.pending_files.empty(), "Remove attachment failed");
+
+    // Drive the sidebar's actual project dialog and switcher.
+    const auto a_dir = dir / "project-one", b_dir = dir / "project-two";
+    std::filesystem::create_directory(a_dir);
+    std::filesystem::create_directory(b_dir);
+    std::ofstream(a_dir / "alpha.txt") << "Project A file";
+    std::ofstream(b_dir / "beta.txt") << "Project B file";
+    auto switch_to = [&](const std::string& id) {
+      require(gtk_combo_box_set_active_id(GTK_COMBO_BOX(chat.project_picker), id.c_str()), "Missing project entry");
+    };
+    struct Form { std::string path; bool submitted{}; } form{a_dir.string()};
+    auto source_id = g_idle_add(+[](gpointer p) -> gboolean {
+      auto& form = *static_cast<Form*>(p);
+      auto* windows = gtk_window_list_toplevels();
+      for (auto* item = windows; item; item = item->next) {
+        auto* dialog = GTK_WIDGET(item->data);
+        if (!GTK_IS_DIALOG(dialog) || !gtk_widget_get_visible(dialog)) continue;
+        auto* name = control(dialog, "Project name");
+        auto* folder = control(dialog, "Project directory");
+        auto* reads = control(dialog, "Read, list, search and attach project files");
+        if (!form.submitted && name && folder && reads) {
+          gtk_entry_set_text(GTK_ENTRY(name), "Alpha");
+          gtk_entry_set_text(GTK_ENTRY(folder), form.path.c_str());
+          gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(reads), TRUE);
+          form.submitted = true;
+          gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
+        } else gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
+      }
+      g_list_free(windows);
+      return G_SOURCE_CONTINUE;
+    }, &form);
+    switch_to("new");
+    g_source_remove(source_id);
+    const auto alpha = chat.project_id;
+    require(form.submitted && !alpha.empty() && chat.current() && chat.current()->project_id == alpha &&
+        chat.profiles.project(alpha)->reads && !chat.profiles.project(alpha)->edits, "New project not bound");
+    const auto alpha_thread = chat.selected;
+    chat.current()->messages.push_back({"user", "Alpha-only text"});
+    require(chat.persist() && chat.current()->branch(0).project_id == alpha, "Project branch lost its scope");
+    edit(chat, "Private draft");
+    chat.queue_files({(b_dir / "beta.txt").string()});
+    finish();
+    require(chat.pending_files.empty(), "Cross-project attachment accepted");
+    chat.queue_files({(a_dir / "alpha.txt").string()});
+    finish();
+    require(chat.pending_files.contains(alpha_thread), "Project attachment rejected");
+    auto beta = new_project("Beta", b_dir);
+    beta.edits = true;
+    chat.save_project(beta, true);
+    require(chat.current()->project_id == beta.id && contents(chat.input).empty() &&
+        !gtk_widget_get_visible(chat.file_bar) && !gtk_widget_get_sensitive(chat.attach), "Draft or read grant crossed projects");
+    gtk_entry_set_text(GTK_ENTRY(chat.search_chats), "Alpha-only");
+    chat.rebuild();
+    require(!chat.current(), "Sidebar search escaped project");
+    chat.new_thread(true);
+    require(chat.current()->temporary && chat.current()->project_id == beta.id, "Temporary project lost");
+    switch_to(alpha);
+    require(chat.selected == alpha_thread && contents(chat.input) == "Private draft" &&
+        gtk_widget_get_visible(chat.file_bar), "Project switch lost state");
+    auto registered = load_server_profiles(chat.settings_path);
+    require(registered.selected_project == alpha && registered.projects.size() == 2, "Project switch not saved");
+    const auto saved_projects = load_threads(chat.history_path);
+    require(std::count_if(saved_projects.begin(), saved_projects.end(),
+        [&](const auto& t) { return t.project_id == beta.id; }) == 1, "Temporary project chat persisted");
+    auto restricted = *chat.profiles.project(alpha);
+    restricted.reads = false;
+    chat.save_project(restricted, false);
+    require(chat.pending_files.empty() && !gtk_widget_get_sensitive(chat.attach), "Read revocation retained pending files");
+    chat.remove_project();
+    switch_to(alpha);
+    require(chat.current() && chat.current()->project_id == alpha && !gtk_widget_get_sensitive(chat.send) &&
+        !gtk_widget_get_sensitive(chat.attach), "Disconnected project inherited server permissions");
+    switch_to("none");
+    require(chat.current() && chat.current()->project_id.empty(), "Unassigned chat inaccessible");
     gtk_widget_destroy(chat.window);
     while (g_main_context_iteration(nullptr, FALSE)) {}
     g_object_unref(chat.app);

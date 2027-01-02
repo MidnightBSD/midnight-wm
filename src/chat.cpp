@@ -86,7 +86,9 @@ struct Chat {
   ServerProfiles profiles;
   GtkWidget *tls_warning{};
   GtkWidget *server{}, *add_server{}, *remove_server{};
-  bool selecting_server{};
+  bool selecting_server{}, selecting_project{};
+  GtkWidget *project_picker{}, *project_options{}, *new_chat{}, *temporary_chat{};
+  std::string project_id;
   // Transcript scrolling. render() arms follow_transcript so the view pins to
   // the newest message while GtkTextView lays the replaced buffer out; the
   // user scrolling away clears it until the next render.
@@ -109,7 +111,7 @@ struct Chat {
   bool history_ok{true}, settings_ok{true}, rebuilding{}, startup_failed{};
   ~Chat() { if (cancellable) g_object_unref(cancellable); }
   Thread* current() {
-    auto it = std::find_if(threads.begin(), threads.end(), [&](const auto& t) { return t.id == selected; });
+    auto it = std::find_if(threads.begin(), threads.end(), [&](const auto& t) { return t.id == selected && t.project_id == project_id; });
     return it == threads.end() ? nullptr : &*it;
   }
   void message(const std::string& text) { if (window) gtk_label_set_text(GTK_LABEL(status), text.c_str()); }
@@ -196,14 +198,20 @@ struct Chat {
     if (!window) return;
     gtk_widget_set_visible(tls_warning, settings.ignore_tls_errors);
     const bool busy = cancellable != nullptr;
-    for (auto* row : turn_rows) gtk_widget_set_sensitive(row, !busy && history_ok && settings_ok);
     gtk_widget_set_sensitive(server, settings_ok && !busy);
     gtk_widget_set_sensitive(add_server, settings_ok && !busy && profiles.servers.size() < max_servers);
     gtk_widget_set_sensitive(remove_server, settings_ok && !busy && profiles.servers.size() > 1);
-    gtk_widget_set_sensitive(attach, !busy && current());
-    gtk_widget_set_sensitive(prompts, !busy && current() && settings_ok);
+    const auto* project = profiles.project(project_id);
+    const bool bound = project_id.empty() || project;
+    for (auto* row : turn_rows) gtk_widget_set_sensitive(row, !busy && bound && history_ok && settings_ok);
+    gtk_widget_set_sensitive(new_chat, history_ok && bound);
+    gtk_widget_set_sensitive(temporary_chat, history_ok && bound);
+    gtk_widget_set_sensitive(project_picker, !busy && settings_ok && history_ok);
+    gtk_widget_set_sensitive(project_options, !busy && settings_ok && history_ok && bound);
+    gtk_widget_set_sensitive(attach, !busy && current() && (project_id.empty() || (project && project->reads)));
+    gtk_widget_set_sensitive(prompts, bound && !busy && current() && settings_ok);
     gtk_widget_set_sensitive(file_bar, !busy);
-    gtk_widget_set_sensitive(send, history_ok && !busy && current());
+    gtk_widget_set_sensitive(send, history_ok && bound && !busy && current());
     gtk_widget_set_sensitive(stop, busy);
     gtk_widget_set_sensitive(detect, settings_ok && !busy);
     gtk_widget_set_sensitive(refresh, settings_ok && !busy);
@@ -213,10 +221,10 @@ struct Chat {
     gtk_widget_set_sensitive(manage, history_ok && thread && !busy);
     gtk_menu_item_set_label(GTK_MENU_ITEM(pin_item), thread && thread->pinned ? "Unpin" : "Pin");
     gtk_menu_item_set_label(GTK_MENU_ITEM(archive_item), thread && thread->archived ? "Restore" : "Archive");
-    gtk_widget_set_sensitive(input, thread != nullptr);
+    gtk_widget_set_sensitive(input, bound && thread != nullptr);
     gtk_widget_set_sensitive(remove, history_ok && current() && selected != active);
     gtk_widget_set_sensitive(reset, history_ok && current() && selected != active);
-    gtk_widget_set_sensitive(compact_button, history_ok && !busy && current() &&
+    gtk_widget_set_sensitive(compact_button, bound && history_ok && !busy && current() &&
         current()->messages.size() >= current()->compacted + 4);
   }
   // The worker only touches the job queue. One GTK timer drains it in
@@ -283,7 +291,7 @@ struct Chat {
     const bool archive = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(archived));
     std::vector<const Thread*> visible;
     for (const auto& t : threads)
-      if (query.empty() ? t.archived == archive : t.matches(query)) visible.push_back(&t);
+      if (t.project_id == project_id && (query.empty() ? t.archived == archive : t.matches(query))) visible.push_back(&t);
     std::stable_partition(visible.begin(), visible.end(), [](auto* t) { return t->pinned; });
     if (std::none_of(visible.begin(), visible.end(), [&](auto* t) { return t->id == selected; })) {
       select(visible.empty() ? "" : visible.front()->id);
@@ -330,7 +338,7 @@ struct Chat {
         draft == drafts.end() ? "" : draft->second.c_str(), -1);
   }
   void insert_thread(Thread t) {
-    if (!history_ok) return;
+    if (!history_ok || t.project_id != project_id || (!project_id.empty() && !profiles.project(project_id))) return;
     threads.insert(threads.begin(), std::move(t));
     if (!threads.front().temporary && !persist()) { threads.erase(threads.begin()); return; }
     rebuilding = true;
@@ -342,7 +350,7 @@ struct Chat {
   }
   void new_thread(bool temporary = false) {
     char* id = g_uuid_string_random();
-    Thread t; t.id = id; t.temporary = temporary; g_free(id);
+    Thread t; t.id = id; t.temporary = temporary; t.project_id = project_id; g_free(id);
     insert_thread(std::move(t));
   }
   void branch_here(std::size_t index) {
@@ -458,12 +466,13 @@ struct Chat {
   }
   bool approve_send(Thread& t, bool compacting, const std::vector<Attachment>* files = nullptr) {
     const auto url = endpoint(settings);
-    const auto destination = profiles.selected + "\n" + url + "\n" + settings.model +
+    const auto destination = t.project_id + "\n" + profiles.selected + "\n" + url + "\n" + settings.model +
         (settings.ignore_tls_errors ? "\ninsecure" : "\nverified");
     if (!files && t.approved_destination == destination) return true;
     std::string notice;
+    if (const auto* p = profiles.project(t.project_id)) notice += "\nProject: " + p->name;
     if (files) {
-      notice = "\n\nInclude these attachments for this reply, including any tool rounds?";
+      notice += "\n\nInclude these attachments for this reply, including any tool rounds?";
       for (const auto& f : *files) notice += "\n• " + f.name + " (~" + std::to_string(f.tokens) + " tokens)";
       notice += "\nOnly attach files you trust. Answers may quote their contents.";
     }
@@ -544,7 +553,8 @@ struct Chat {
     if (!temporary && !persist()) { threads = old; return; }
     drafts.erase(selected);
     pending_files.erase(selected);
-    select(threads.empty() ? "" : threads.front().id); rebuild();
+    select(""); rebuild();
+    if (!project_id.empty() && !profiles.project(project_id)) refresh_projects();
   }
   void reset_context() {
     const auto source = selected;
@@ -703,6 +713,11 @@ struct Chat {
     if (detecting && settings.model.empty()) { message("Choose a model to check its context capacity."); return; }
     if (listing) forget_context_limits();
     auto job = std::make_unique<Job>(); job->owner = this; job->settings = settings; job->listing = listing; job->compacting = compacting;
+    if (!listing) {
+      if (!current() || current()->project_id != project_id) return;
+      try { job->settings = profiles.for_conversation(settings, project_id); }
+      catch (const std::exception& e) { message(e.what()); return; }
+    }
     job->detecting = detecting;
     job->daily = budget();
     if (compacting) {
@@ -768,7 +783,7 @@ struct Chat {
       auto& s = *static_cast<Chat*>(p); s.deadline = 0; s.timed_out = true;
       g_cancellable_cancel(s.cancellable); return G_SOURCE_REMOVE;
     }, this);
-    message(detecting ? "Checking model context capacity…" : compacting ? "Compacting older context… The full transcript will be retained." : listing ? "Loading models…" : (tools_enabled(settings) ? "Waiting for the model… Enabled tools may run; results will appear in the transcript." : "Waiting for the model… Older context will be summarized if needed."));
+    message(detecting ? "Checking model context capacity…" : compacting ? "Compacting older context… The full transcript will be retained." : listing ? "Loading models…" : (tools_enabled(job->settings) ? "Waiting for the model… Enabled tools may run; results will appear in the transcript." : "Waiting for the model… Older context will be summarized if needed."));
     // Hold the application until completion, even if its last window closes.
     g_application_hold(G_APPLICATION(app));
     auto* task = g_task_new(nullptr, cancellable, +[](GObject*, GAsyncResult* result, gpointer data) {
@@ -1166,7 +1181,7 @@ struct Chat {
       gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(commands), item);
     gtk_combo_box_set_active(GTK_COMBO_BOX(commands), initial.command_mode);
     pack(commands);
-    auto* warning = gtk_label_new("Every call requires approval. Results go to the model and may be saved in history. Diagnostics allow only pwd, id, uptime, uname -a and df -h. Full shell and Git access can run arbitrary code as you, read credentials, change files outside this folder and use the network. Review every command. Stop cannot undo changes.");
+    auto* warning = gtk_label_new("These defaults apply only to No project. Project permissions are set in the sidebar. Every call requires approval. Results go to the model and may be saved in history. Diagnostics allow only pwd, id, uptime, uname -a and df -h. Full shell and Git access can run arbitrary code as you, read credentials, change files outside this folder and use the network. Review every command. Stop cannot undo changes.");
     gtk_label_set_line_wrap(GTK_LABEL(warning), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(warning), 54);
     pack(warning);
@@ -1502,12 +1517,17 @@ struct Chat {
   }
   void queue_files(std::vector<std::string> paths) {
     if (!current() || cancellable || paths.empty()) return;
+    const auto* project = profiles.project(project_id);
+    if (current()->project_id != project_id || (!project_id.empty() && (!project || !project->reads))) {
+      message("Enable file reads for this project before attaching files."); return;
+    }
     auto existing = pending_files.find(selected);
     if (paths.size() + (existing == pending_files.end() ? 0 : existing->second.size()) > max_attachments) {
       message("Attach at most four files per message."); return;
     }
     struct Load {
       std::vector<std::string> paths;
+      std::optional<Project> project;
       std::vector<Attachment> files;
       std::string error;
     };
@@ -1543,12 +1563,12 @@ struct Chat {
       s.sensitivity();
       g_application_release(G_APPLICATION(s.app));
     }, this);
-    g_task_set_task_data(task, new Load{std::move(paths), {}, {}}, +[](gpointer p) { delete static_cast<Load*>(p); });
+    g_task_set_task_data(task, new Load{std::move(paths), project ? std::optional<Project>(*project) : std::nullopt, {}, {}}, +[](gpointer p) { delete static_cast<Load*>(p); });
     g_task_set_return_on_cancel(task, FALSE);
     g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable* cancel) {
       auto& load = *static_cast<Load*>(data);
       try {
-        for (const auto& path : load.paths) load.files.push_back(read_attachment(path, cancel));
+        for (const auto& path : load.paths) load.files.push_back(read_attachment(path, cancel, load.project ? &*load.project : nullptr));
       } catch (const std::exception& e) { load.error = e.what(); }
       g_task_return_boolean(task, TRUE);
     });
@@ -1558,6 +1578,7 @@ struct Chat {
     const auto id = selected;
     auto* d = gtk_file_chooser_dialog_new("Attach text, source, PDF, PNG or JPEG", GTK_WINDOW(window),
         GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Attach", GTK_RESPONSE_OK, nullptr);
+    if (auto* p = profiles.project(project_id)) gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(d), p->root.c_str());
     gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(d), TRUE);
     gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(d), TRUE);
     std::vector<std::string> paths;
@@ -1615,13 +1636,179 @@ struct Chat {
       else s.message("Drop up to four local files while Chat is idle.");
     }), this);
   }
+  void refresh_projects() {
+    selecting_project = true;
+    auto* combo = GTK_COMBO_BOX_TEXT(project_picker);
+    gtk_combo_box_text_remove_all(combo);
+    gtk_combo_box_text_append(combo, "none", "No project");
+    for (const auto& p : profiles.projects) gtk_combo_box_text_append(combo, p.id.c_str(), p.name.c_str());
+    // Keep orphaned histories accessible without granting default server tools.
+    std::vector<std::string> missing;
+    for (const auto& t : threads) {
+      if (t.project_id.empty() || profiles.project(t.project_id) ||
+          std::find(missing.begin(), missing.end(), t.project_id) != missing.end()) continue;
+      missing.push_back(t.project_id);
+      gtk_combo_box_text_append(combo, t.project_id.c_str(), ("Disconnected " + t.project_id.substr(0, 8)).c_str());
+    }
+    gtk_combo_box_text_append(combo, "new", "New project…");
+    const auto* project = profiles.project(project_id);
+    if (!project && std::find(missing.begin(), missing.end(), project_id) == missing.end()) project_id.clear();
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(combo), project_id.empty() ? "none" : project_id.c_str());
+    gtk_widget_set_tooltip_text(project_picker, project ? project->root.c_str() : "Select a project or create one");
+    gtk_widget_set_tooltip_text(project_options, project ? "Project permissions" : "New project");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(search_chats), project_id.empty() ? "Search unassigned chats" : "Search this project");
+    selecting_project = false;
+  }
+  void activate_project(ServerProfiles next, std::string id) {
+    if (cancellable || !settings_ok || !history_ok) return;
+    next.selected_project = next.project(id) ? id : "";
+    save_server_profiles(settings_path, next);
+    if (project_id != id) select("");
+    profiles = std::move(next);
+    project_id = std::move(id);
+    rebuilding = true;
+    gtk_entry_set_text(GTK_ENTRY(search_chats), "");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(archived), FALSE);
+    refresh_projects();
+    rebuild();
+    const auto* p = profiles.project(project_id);
+    if (p) message(p->name + " • " + p->root + (p->reads ? " • Read" : "") +
+        (p->edits ? " • Reviewed edits" : "") + " • Shell disabled");
+    else message(project_id.empty() ? "No project. Server tool settings apply." :
+        "Disconnected project. View, export or delete these chats. Sending is disabled.");
+  }
+  void save_project(Project project, bool adding) {
+    auto next = edited_profiles();
+    const auto id = project.id;
+    bool rebound = false;
+    if (adding) next.projects.push_back(project);
+    else {
+      auto it = std::find_if(next.projects.begin(), next.projects.end(), [&](const auto& p) { return p.id == id; });
+      if (it == next.projects.end() || it->root != project.root) throw std::runtime_error("Project directory cannot be changed.");
+      rebound = it->identity != project.identity;
+      *it = project;
+    }
+    activate_project(std::move(next), id);
+    for (auto& t : threads) if (t.project_id == id) {
+      t.approved_destination.clear();
+      if (rebound || !project.reads) pending_files.erase(t.id);
+    }
+    refresh_files();
+    if (adding) new_thread();
+  }
+  void remove_project() {
+    auto next = edited_profiles();
+    const auto id = project_id;
+    std::erase_if(next.projects, [&](const auto& p) { return p.id == id; });
+    activate_project(std::move(next), "");
+    for (auto& t : threads) if (t.project_id == id) {
+      pending_files.erase(t.id);
+      t.approved_destination.clear();
+    }
+  }
+  void configure_project(bool adding) {
+    if (cancellable || !settings_ok || !history_ok) return;
+    const auto* existing = adding ? nullptr : profiles.project(project_id);
+    if (!adding && !existing) return;
+    const auto original = existing ? *existing : Project{};
+    auto* dialog = gtk_dialog_new_with_buttons(adding ? "New project" : "Project permissions",
+        GTK_WINDOW(window), GTK_DIALOG_MODAL, "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_OK, nullptr);
+    if (!adding) gtk_dialog_add_button(GTK_DIALOG(dialog), "_Remove project…", 1);
+    auto* box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_container_set_border_width(GTK_CONTAINER(box), 16);
+    gtk_box_set_spacing(GTK_BOX(box), 10);
+    auto pack = [&](GtkWidget* widget) { gtk_box_pack_start(GTK_BOX(box), widget, FALSE, FALSE, 0); };
+    auto* name = gtk_entry_new();
+    accessible(name, "Project name");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Project name");
+    gtk_entry_set_text(GTK_ENTRY(name), original.name.c_str());
+    pack(name);
+    auto* directory_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    pack(directory_row);
+    auto* folder = gtk_entry_new();
+    accessible(folder, "Project directory");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(folder), "Absolute project directory");
+    gtk_entry_set_text(GTK_ENTRY(folder), original.root.c_str());
+    gtk_editable_set_editable(GTK_EDITABLE(folder), adding);
+    gtk_box_pack_start(GTK_BOX(directory_row), folder, TRUE, TRUE, 0);
+    if (adding) {
+      auto* browse = gtk_button_new_with_label("Browse…");
+      gtk_box_pack_start(GTK_BOX(directory_row), browse, FALSE, FALSE, 0);
+      g_signal_connect(browse, "clicked", G_CALLBACK(+[](GtkButton* button, gpointer data) {
+        auto* parent = gtk_widget_get_toplevel(GTK_WIDGET(button));
+        auto* chooser = gtk_file_chooser_dialog_new("Choose project directory", GTK_WINDOW(parent),
+            GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Cancel", GTK_RESPONSE_CANCEL, "_Select", GTK_RESPONSE_ACCEPT, nullptr);
+        gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(chooser), TRUE);
+        if (gtk_dialog_run(GTK_DIALOG(chooser)) == GTK_RESPONSE_ACCEPT) {
+          auto* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+          if (path && g_utf8_validate(path, -1, nullptr)) gtk_entry_set_text(GTK_ENTRY(data), path);
+          g_free(path);
+        }
+        gtk_widget_destroy(chooser);
+      }), folder);
+    }
+    auto* reads = gtk_check_button_new_with_label("Read, list, search and attach project files");
+    auto* edits = gtk_check_button_new_with_label("Create files and apply patches after diff review");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(reads), original.reads);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(edits), original.edits);
+    pack(reads); pack(edits);
+    auto* info = gtk_label_new("This folder has its own conversations and permissions. Each tool call asks for approval. Server tools, shell commands and Git helpers are disabled here. Approved results go to the selected model server.");
+    gtk_label_set_line_wrap(GTK_LABEL(info), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(info), 52);
+    pack(info);
+    gtk_widget_show_all(box);
+    for (;;) {
+      int response = gtk_dialog_run(GTK_DIALOG(dialog));
+      if (response != 1 && response != GTK_RESPONSE_OK) break;
+      try {
+        if (response == 1) {
+          if (!confirm("Disconnect project? Its files stay on disk. Existing chats remain available for viewing and export without tool access. Pending attachments will be discarded.")) continue;
+          remove_project();
+        } else {
+          auto project = new_project(gtk_entry_get_text(GTK_ENTRY(name)), gtk_entry_get_text(GTK_ENTRY(folder)));
+          if (!adding) {
+            project.id = original.id;
+            if (project.identity != original.identity && !confirm("This directory has been replaced. Bind these chats and permissions to the replacement at the same path?")) continue;
+          }
+          project.reads = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(reads));
+          project.edits = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(edits));
+          save_project(std::move(project), adding);
+        }
+        break;
+      } catch (const std::exception& e) { error_dialog(e.what()); }
+    }
+    gtk_widget_destroy(dialog);
+    refresh_projects();
+  }
+  void build_projects(GtkWidget* side) {
+    auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_pack_start(GTK_BOX(side), row, FALSE, FALSE, 0);
+    project_picker = gtk_combo_box_text_new();
+    accessible(project_picker, "Project");
+    auto* cells = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(project_picker));
+    if (cells) g_object_set(cells->data, "ellipsize", PANGO_ELLIPSIZE_END, "max-width-chars", 14, nullptr);
+    g_list_free(cells);
+    gtk_box_pack_start(GTK_BOX(row), project_picker, TRUE, TRUE, 0);
+    project_options = button(row, "…", +[](Chat& s) { s.configure_project(s.project_id.empty()); });
+    accessible(project_options, "Project settings");
+    g_signal_connect(project_picker, "changed", G_CALLBACK(+[](GtkComboBox* picker, gpointer data) {
+      auto& s = *static_cast<Chat*>(data);
+      auto* key = gtk_combo_box_get_active_id(picker);
+      if (!key || s.selecting_project) return;
+      if (s.cancellable) { s.refresh_projects(); return; }
+      const std::string id(key);
+      try {
+        if (id == "new") s.configure_project(true);
+        else s.activate_project(s.edited_profiles(), id == "none" ? "" : id);
+      } catch (const std::exception& e) { s.refresh_projects(); s.error_dialog(e.what()); }
+    }), this);
+  }
   void build_management(GtkWidget* side) {
     search_chats = gtk_search_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(search_chats), "Search all chats");
     gtk_entry_set_width_chars(GTK_ENTRY(search_chats), 12);
     gtk_entry_set_max_length(GTK_ENTRY(search_chats), 256);
-    gtk_widget_set_tooltip_text(search_chats, "Search titles, messages and tool results, including archived chats (Ctrl+Shift+F)");
-    accessible(search_chats, "Search all conversations");
+    gtk_widget_set_tooltip_text(search_chats, "Search this chat list, including archived chats (Ctrl+Shift+F)");
+    accessible(search_chats, "Search conversations in the current list");
     gtk_box_pack_start(GTK_BOX(side), search_chats, FALSE, FALSE, 0);
     g_signal_connect(search_chats, "search-changed", G_CALLBACK(+[](GtkSearchEntry*, gpointer p) {
       auto& s = *static_cast<Chat*>(p);
@@ -1794,7 +1981,8 @@ struct Chat {
     auto* pane = gtk_paned_new(GTK_ORIENTATION_HORIZONTAL); gtk_paned_set_position(GTK_PANED(pane), 210);
     gtk_box_pack_start(GTK_BOX(outer), pane, TRUE, TRUE, 0);
     auto* side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); gtk_paned_pack1(GTK_PANED(pane), side, FALSE, FALSE);
-    button(side, "_New conversation", +[](Chat& s) { s.new_thread(); });
+    build_projects(side);
+    new_chat = button(side, "_New conversation", +[](Chat& s) { s.new_thread(); });
     build_management(side);
     list = gtk_list_box_new(); accessible(list, "Conversations");
     auto* empty = gtk_label_new("No conversations");
@@ -1804,8 +1992,8 @@ struct Chat {
     remove = button(side, "_Delete conversation", +[](Chat& s) { s.delete_thread(); });
     compact_button = button(side, "_Compact now", +[](Chat& s) { s.start(false, true); });
     reset = button(side, "Reset conte_xt", +[](Chat& s) { s.reset_context(); });
-    auto* temp = button(side, "Temporar_y chat", +[](Chat& s) { s.new_thread(true); });
-    gtk_widget_set_tooltip_text(temp, "New conversation kept in memory only until deletion or exit");
+    temporary_chat = button(side, "Temporar_y chat", +[](Chat& s) { s.new_thread(true); });
+    gtk_widget_set_tooltip_text(temporary_chat, "New conversation kept in memory only until deletion or exit");
     auto* right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); gtk_widget_set_margin_start(right, 8);
     gtk_paned_pack2(GTK_PANED(pane), right, TRUE, FALSE);
     build_find(right);
@@ -1912,8 +2100,10 @@ struct Chat {
     gtk_entry_set_text(GTK_ENTRY(gtk_bin_get_child(GTK_BIN(model))), settings.model.c_str());
     try { threads = load_threads(history_path); }
     catch (const std::exception& e) { history_ok = false; message(std::string("History was not loaded or overwritten: ") + e.what()); }
+    project_id = profiles.selected_project;
+    refresh_projects();
     if (threads.empty() && history_ok) new_thread();
-    else { if (!threads.empty()) selected = threads.front().id; rebuild(); }
+    else rebuild();
     gtk_widget_show_all(window); gtk_widget_grab_focus(input); sensitivity();
   }
 };

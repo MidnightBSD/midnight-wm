@@ -263,7 +263,7 @@ try:
     key('ctrl+a'); key('BackSpace')
     time.sleep(.3)
     g = geometry(window)
-    run('xdotool', 'mousemove', str(g['X'] + 60), str(g['Y'] + 190), 'click', '1')
+    run('xdotool', 'mousemove', str(g['X'] + 60), str(g['Y'] + 230), 'click', '1')
     key('Home'); key('Down'); key('Return')
     until(lambda: any(t['id'] == first_id and t.get('pinned') for t in threads()),
           'Search or pin did not select the earlier chat', timeout=5)
