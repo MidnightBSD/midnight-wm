@@ -470,6 +470,7 @@ struct Chat {
     const auto& s = job.settings;
     const std::string name = web ? "web search" : midnight::sanitize_display_text(tool.name);
     std::string details = "Allow " + name + "?\n";
+    if (workspace_tool(tool.name)) details += tool.result + "\n";
     if (tool.name == "man_page") details += "Read an installed manual page using mandoc.\n";
     if (web) {
       details += "Query will be sent to " + (s.search_provider == "brave" ? std::string("Brave Search") : midnight::sanitize_display_text(s.search_url));
@@ -1122,6 +1123,29 @@ struct Chat {
     gtk_label_set_line_wrap(GTK_LABEL(instruction_hint), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(instruction_hint), 54);
     gtk_box_pack_start(GTK_BOX(instructions), instruction_hint, FALSE, FALSE, 0);
+    auto* workspace = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(workspace), 16);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), workspace, gtk_label_new("Workspace"));
+    auto pack = [&](GtkWidget* w) { gtk_box_pack_start(GTK_BOX(workspace), w, FALSE, FALSE, 0); };
+    pack(gtk_label_new("Trusted working directory for this server"));
+    auto* folder = gtk_entry_new();
+    accessible(folder, "Working directory");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(folder), "Absolute path to a trusted project folder");
+    gtk_entry_set_text(GTK_ENTRY(folder), initial.workspace.c_str());
+    pack(folder);
+    auto* reads = gtk_check_button_new_with_label("Allow directory listings, file reads and text searches");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(reads), initial.workspace_files);
+    pack(reads);
+    auto* commands = gtk_combo_box_text_new();
+    accessible(commands, "Command access");
+    for (auto* item : {"Commands disabled", "Read-only diagnostics", "Ask before each shell or Git command"})
+      gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(commands), item);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(commands), initial.command_mode);
+    pack(commands);
+    auto* warning = gtk_label_new("Every call requires approval. Results go to the model and may be saved in history. Diagnostics allow only pwd, id, uptime, uname -a and df -h. Full shell and Git access can run arbitrary code as you, read credentials, change files outside this folder and use the network. Review every command. Stop cannot undo changes.");
+    gtk_label_set_line_wrap(GTK_LABEL(warning), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(warning), 54);
+    pack(warning);
     gtk_widget_show_all(dialog);
     while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
       try {
@@ -1154,6 +1178,9 @@ struct Chat {
         next.tool_calls = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(calls));
         next.file_search = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(files));
         next.system_information = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(system));
+        next.workspace = gtk_entry_get_text(GTK_ENTRY(folder));
+        next.workspace_files = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(reads));
+        next.command_mode = gtk_combo_box_get_active(GTK_COMBO_BOX(commands));
         next.man_page = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(manual));
         next.package_queries = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(packages));
         next.web_search = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(web));

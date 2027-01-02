@@ -44,8 +44,8 @@ starting a keyring here may prompt for its password when first used.
 
 Run `midnightbsd-chat` or choose **Midnight Chat** from Programs. This separate
 GTK 3 application provides chat with local or LAN OpenAI-compatible
-servers. Optional tools provide bounded, read-only information for a chat; there
-is no general-purpose command execution or autonomous agent. Building
+servers. Optional tools include local searches and commands that require
+approval for each call. Building
 it requires GTK 3, `libcmark` (`textproc/cmark`), `libsoup-3.0`, `json-glib-1.0`
 and SQLite 3.
 
@@ -202,7 +202,32 @@ Summaries can lose details. Original messages remain visible in the conversation
 preserving the transcript. Very large individual turns produce an error
 instead of being silently truncated.
 
-The **Tools** tab in Settings enables each tool separately; all are off by
+**Settings → Workspace** selects a trusted project folder per server. File
+access and commands have separate controls. Each call requires approval.
+Review the arguments and destination before sharing local data. Expand
+a recent workspace tool in the transcript to see its arguments and result.
+
+- File access enables `list_directory`, `read_file` and `search_files`.
+  Paths are relative to the selected directory. Hidden components, symlinks
+  and multi-link files are excluded from reads. Reads accept UTF-8 files up to
+  256 KiB and an optional starting line. Literal searches scan up to 64 files
+  in one directory. Listings and searches examine up to 512 directory entries.
+- Read-only diagnostics accept exactly `pwd`, `id`, `uptime`, `uname -a` or
+  `df -h` and invoke the system binaries directly.
+- Full command access enables `run_shell_command` through `/bin/sh -c`,
+  `git_status` and `git_diff` against HEAD. Git requires an installed Git
+  executable. Only use this mode with trusted repositories. Commands and Git
+  helpers have your user privileges, can read credentials and contact the
+  network, and can modify files outside the starting folder. Chat refuses
+  full command access as root. Review every command, including retries.
+
+Commands get a minimal environment and no interactive input. Chat stops the
+process group after 15 seconds, on Stop, or when combined output exceeds
+7,400 bytes. A detached process may survive. Stopping or losing a server
+response cannot undo side effects. Results can be saved in conversation
+history and sent to the model, including on later turns.
+
+The **Tools** tab in Settings enables the other tools separately. All are off by
 default. A model with tool-calling support is required when tools are enabled.
 Chat asks before each tool call and displays its arguments and destination.
 Declining skips that call. Authorized results go to the selected model server.

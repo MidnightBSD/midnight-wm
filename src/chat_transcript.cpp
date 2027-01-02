@@ -1,11 +1,25 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 #include "chat_transcript.hpp"
+#include "chat_tools.hpp"
 #include <algorithm>
 
 namespace midnight::chat {
 namespace {
 constexpr std::size_t max_history_spans = 8192;
+GtkWidget* detail_panel(const char* title, const std::string& body) {
+  auto* expander = gtk_expander_new(title);
+  auto* pane = gtk_scrolled_window_new(nullptr, nullptr);
+  gtk_widget_set_size_request(pane, 360, 130);
+  auto* text = gtk_text_view_new();
+  gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
+  gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD_CHAR);
+  gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)), body.c_str(), -1);
+  gtk_container_add(GTK_CONTAINER(pane), text);
+  gtk_container_add(GTK_CONTAINER(expander), pane);
+  gtk_text_view_set_monospace(GTK_TEXT_VIEW(text), TRUE);
+  return expander;
+}
 GtkWidget* code_header(const std::string& language, std::string_view code) {
   auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
   auto* label = gtk_label_new(language.c_str());
@@ -117,6 +131,10 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
     for (std::size_t i = 0; i < thread->messages.size(); ++i) {
       const auto& m = thread->messages[i];
       for (const auto& tool : m.tools) {
+        if (workspace_tool(tool.name) && thread->messages.size() - i <= 32 && widgets.size() < 64) {
+          widgets.push_back({pos, detail_panel(tool.name.c_str(), tool.arguments + "\n" + tool.result), true});
+          continue;
+        }
         const int begin = pos;
         append("Tool: "); append(tool.name); append("\nArguments: "); append(tool.arguments);
         append("\n"); append(tool.result);
@@ -139,15 +157,7 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
       }
       append("\n");
       if (assistant && !m.reasoning.empty() && thread->messages.size() - i <= reasoning_window) {
-        auto* expander = gtk_expander_new("Model reasoning");
-        auto* pane = gtk_scrolled_window_new(nullptr, nullptr);
-        gtk_widget_set_size_request(pane, 360, 130);
-        auto* text = gtk_text_view_new();
-        gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
-        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD_CHAR);
-        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)), m.reasoning.c_str(), -1);
-        gtk_container_add(GTK_CONTAINER(pane), text);
-        gtk_container_add(GTK_CONTAINER(expander), pane);
+        auto* expander = detail_panel("Model reasoning", m.reasoning);
         widgets.push_back({pos, expander, true});
       }
       if (assistant && markdown && i >= first && styles.size() < max_history_spans) {

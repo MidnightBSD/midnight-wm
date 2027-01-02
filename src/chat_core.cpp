@@ -857,9 +857,12 @@ Runtime runtime(const Settings& configured, const Thread& t, GCancellable* cance
       std::any_of(t.messages.back().files.begin(), t.messages.back().files.end(), [](const auto& f) { return f.image; }))
     fail("This model reports no image support. Choose a vision model or remove the image.");
   Runtime r{configured, info, daily};
-  if (detected.capabilities.tools == Capabilities::No)
+  if (detected.capabilities.tools == Capabilities::No) {
+    r.settings.command_mode = 0;
+    r.settings.workspace_files = false;
     r.settings.man_page = r.settings.file_search = r.settings.system_information =
         r.settings.package_queries = r.settings.web_search = false;
+  }
   r.settings.context = detected.tokens;
   const auto options = configured.selected_model();
   r.settings.reply = std::min(options.reply, r.settings.context / 2);
@@ -1004,6 +1007,9 @@ Settings profile_settings(JsonObject* o) {
   if (json_object_has_member(o, "tls_ca_file")) s.tls_ca_file = string(o, "tls_ca_file");
   if (json_object_has_member(o, "streaming")) s.streaming = flag("streaming");
   s.ignore_tls_errors = flag("ignore_tls_errors");
+  if (json_object_has_member(o, "workspace")) s.workspace = string(o, "workspace");
+  if (json_object_has_member(o, "command_mode")) s.command_mode = number(o, "command_mode", 0, 2);
+  s.workspace_files = flag("workspace_files");
   s.man_page = flag("man_page");
   s.file_search = flag("file_search"); s.system_information = flag("system_information");
   s.package_queries = flag("package_queries"); s.web_search = flag("web_search");
@@ -1034,6 +1040,9 @@ void profile_settings(Builder& b, const Settings& s) {
     }
     b.end_array();
   }
+  b.text("workspace", s.workspace);
+  b.integer("command_mode", s.command_mode);
+  b.boolean("workspace_files", s.workspace_files);
   b.boolean("man_page", s.man_page);
   b.boolean("file_search", s.file_search); b.boolean("system_information", s.system_information);
   b.boolean("package_queries", s.package_queries); b.boolean("web_search", s.web_search);
@@ -1432,7 +1441,10 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
         }
         if (previous != final.tools.end())
           tool.result = "Repeated search skipped. Use the existing result from tool call " + previous->id + " above. Refine the query only if needed, or answer from the available evidence and explain what remains unresolved.";
-        else if (!confirm || !confirm(tool, has_local_results))
+        else if (workspace_tool(tool.name)) {
+          tool.result = run_workspace_tool(s, tool, cancel, confirm, has_local_results);
+          has_local_results = true;
+        } else if (!confirm || !confirm(tool, has_local_results))
           tool.result = confirm ? "Tool declined by the user. Answer from the available evidence."
                                 : "Tool skipped because confirmation is unavailable. Answer from the available evidence.";
         else {

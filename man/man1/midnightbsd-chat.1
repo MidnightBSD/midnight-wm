@@ -266,8 +266,25 @@ Further tool requests are ignored; collected results are preserved with a
 notice if the model provides no final answer.
 Output is bounded and explicitly truncated when needed to fit context.
 Stop also cancels tools.
-The application cannot execute arbitrary model-generated commands or install
-or remove packages.
+.Pp
+The Workspace tab sets a trusted working directory per server.
+Optional directory listings, UTF-8 file reads and literal text searches use
+relative paths and reject hidden components and symbolic links.
+Reads require a single-link regular file of at most 256 KiB.
+Search examines up to 64 files in one directory.
+Read-only diagnostics run only pwd, id, uptime, uname -a and df -h.
+Full command mode enables shell commands, Git status and Git diff against HEAD.
+Each call needs separate approval.
+Expand recent workspace results in the transcript to inspect them.
+.Pp
+Full command mode refuses root.
+Commands and Git helpers can access credentials, change files outside the
+starting folder and use the network with your privileges.
+Commands use a minimal environment and no interactive input.
+Stop, a 15 second timeout or output over 7400 bytes terminates the
+process group.
+Detached processes may survive and changes cannot be undone by Stop.
+.Pp
 TLS certificates are verified by default; an optional PEM CA certificate
 file can be configured per server, or certificate validation can be ignored
 via the opt-in setting (insecure).

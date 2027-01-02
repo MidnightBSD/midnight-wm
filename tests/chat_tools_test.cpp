@@ -200,6 +200,19 @@ int main(int argc, char** argv) {
     compacted = complete(s, compacted, cancel, nullptr, permit);
     require(compacted.compacted > 0, "Tool context was not compacted");
     Thread pending; pending.id = t.id; pending.messages.push_back({"user", "Use tools"});
+    auto diagnostic = s;
+    diagnostic.file_search = diagnostic.system_information = diagnostic.package_queries = diagnostic.web_search = false;
+    diagnostic.workspace = root.string();
+    diagnostic.command_mode = 1;
+    diagnostic.model = "fixture-diagnostic";
+    bool prompted = false;
+    const auto ran = complete(diagnostic, pending, cancel, nullptr, [&](const ToolUse& preview, bool) {
+      prompted = preview.result.contains("/bin/pwd") && preview.result.contains(root.string());
+      return prompted;
+    });
+    require(prompted && ran.messages.back().tools.at(0).result.contains("Exit 0"), "Diagnostic approval failed");
+    const auto skipped = complete(diagnostic, pending, cancel);
+    require(skipped.messages.back().tools.at(0).result.contains("unavailable"), "Missing approval ran diagnostic");
     manual.model = "fixture-manual";
     manual.url = s.url;
     manual.token = s.token;

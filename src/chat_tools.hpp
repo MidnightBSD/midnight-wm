@@ -14,6 +14,9 @@ struct ToolPaths {
   std::string apt_cache{"/usr/bin/apt-cache"};
   std::string pkg{"/usr/local/sbin/pkg"};
 };
+bool workspace_tool(const std::string& name);
+std::string run_workspace_tool(const Settings&, const ToolUse&, GCancellable*, const ToolConfirm&, bool local);
+void validate_workspace(const Settings&);
 // Descriptions contain no credentials. Executors accept only the advertised schema.
 std::string tool_definitions(const Settings& settings);
 std::string execute_tool(const Settings& settings, const std::string& name,
