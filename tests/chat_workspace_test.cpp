@@ -6,6 +6,7 @@
 #include <iostream>
 #include <pwd.h>
 #include <thread>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace midnight::chat;
@@ -34,6 +35,7 @@ int main() {
     Temp tmp{pattern};
     auto root = tmp.path / "project";
     fs::create_directories(root / "src");
+    fs::permissions(root, fs::perms::owner_all);
     std::ofstream(root / "src/example") << "first\nneedle\n";
     std::ofstream(tmp.path / "outside") << "private";
     fs::create_symlink(tmp.path / "outside", root / "link");
@@ -43,11 +45,13 @@ int main() {
     Settings s;
     s.workspace = root.string();
     bool allow = true;
-    std::string review;
+    std::string review, diff;
+    std::function<bool()> on_diff = [] { return true; };
     auto invoke = [&](std::string name, std::string args = "{}") {
       return run_workspace_tool(s, {"id", name, args, ""}, cancel, [&](const ToolUse& request, bool) {
         review = request.result;
-        return allow;
+        diff = request.diff;
+        return allow && (diff.empty() || on_diff());
       }, false);
     };
     auto shell = [&](const std::string& cmd) { return invoke("run_shell_command", "{\"command\":\"" + cmd + "\"}"); };
@@ -86,6 +90,58 @@ int main() {
       std::ofstream(root / "src/example") << "changed\n";
       require(invoke("git_status").contains("src/example") && invoke("git_diff").contains("+changed"), "Git inspection failed");
     }
+    s.command_mode = 0;
+    s.workspace_files = false;
+    auto create = [&] { return invoke("write_file", R"({"path":"new.txt","content":"one\ntwo\nthree\n"})"); };
+    auto patch = [&] { return invoke("apply_patch", R"({"path":"new.txt","old_text":"two","new_text":"updated"})"); };
+    rejects(create);
+    rejects(patch);
+    s.workspace_edits = true;
+    require(tools_enabled(s) && tool_definitions(s).contains("apply_patch") &&
+        !tool_definitions(s).contains("run_shell_command"), "Edit-only settings leaked");
+    save_settings(tmp.path / "settings.json", s);
+    require(load_settings(tmp.path / "settings.json").workspace_edits, "Edit setting lost");
+    const auto target = root / "new.txt";
+    auto contents = [&] {
+      std::ifstream file(target);
+      return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    allow = false;
+    rejects(create);
+    require(!fs::exists(target), "Declined file creation ran");
+    allow = true;
+    require(create().starts_with("Created") && diff.contains("+ two") && contents() == "one\ntwo\nthree\n",
+        "Create preview or contents missing");
+    struct stat st{};
+    require(!stat(target.c_str(), &st) && (st.st_mode & 0777) == 0600, "New file permissions");
+    rejects(create);
+    rejects([&] { invoke("write_file", R"({"path":"escape/other","content":"x"})"); });
+    rejects([&] { invoke("write_file", R"({"path":"../other","content":"x"})"); });
+    rejects([&] { invoke("write_file", R"({"path":".hidden","content":"x"})"); });
+    rejects([&] { invoke("write_file", R"({"path":"bad","content":"x\u202ey"})"); });
+    rejects([&] { invoke("apply_patch", R"({"path":"new.txt","old_text":"e","new_text":"X"})"); });
+    rejects([&] { invoke("apply_patch", R"({"path":"link","old_text":"private","new_text":"X"})"); });
+    rejects([&] { invoke("apply_patch", R"({"path":"hard","old_text":"private","new_text":"X"})"); });
+    on_diff = [] { return false; };
+    rejects(patch);
+    require(diff == "@@ line 2 @@\n- two\n+ updated\n" && contents() == "one\ntwo\nthree\n", "Failed diff review");
+    on_diff = [&] { std::ofstream(target, std::ios::app) << "external\n"; return true; };
+    rejects(patch);
+    require(contents().ends_with("external\n"), "External edit overwritten");
+    on_diff = [] { return true; };
+    require(!chmod(target.c_str(), 0740) && patch().starts_with("Patched") &&
+        contents() == "one\nupdated\nthree\nexternal\n", "Patch failed");
+    require(!stat(target.c_str(), &st) && (st.st_mode & 0777) == 0740, "Mode lost");
+    on_diff = [&] {
+      fs::rename(target, root / "backup");
+      fs::create_symlink(root / "backup", target);
+      return true;
+    };
+    rejects([&] { invoke("apply_patch", R"({"path":"new.txt","old_text":"one","new_text":"error"})"); });
+    require(contents().starts_with("one\n"), "Symlink substitution succeeded");
+    for (auto& entry : fs::directory_iterator(root))
+      require(!entry.path().filename().string().starts_with(".chat-edit-"), "Left staged file behind");
+    s.command_mode = 2;
     std::jthread stop([&] { g_usleep(150000); g_cancellable_cancel(cancel); });
     rejects([&] { shell("sleep 30"); });
     stop.join();

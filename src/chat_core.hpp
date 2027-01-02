@@ -42,7 +42,7 @@ struct Settings {
   bool ignore_tls_errors{};
   bool streaming{true};
   std::string workspace;
-  bool workspace_files{};
+  bool workspace_files{}, workspace_edits{};
   int command_mode{}; // 0 disabled, 1 fixed diagnostics, 2 arbitrary commands with approval
   bool man_page{}, file_search{}, system_information{}, package_queries{}, web_search{};
   std::string search_provider{"brave"}, search_url, search_token;
@@ -85,7 +85,10 @@ struct ServerProfiles {
 ServerProfile new_server_profile(const std::string& name);
 ServerProfiles load_server_profiles(const std::filesystem::path& path);
 void save_server_profiles(const std::filesystem::path& path, const ServerProfiles& profiles);
-struct ToolUse { std::string id, name, arguments, result; };
+struct ToolUse {
+  std::string id, name, arguments, result;
+  std::string diff{}; // Local confirmation only. Never serialized or returned to the model.
+};
 struct Attachment {
   std::string name, data; // UTF-8 or a re-encoded image data URL.
   std::size_t tokens{};

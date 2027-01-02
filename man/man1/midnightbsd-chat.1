@@ -272,6 +272,20 @@ Optional directory listings, UTF-8 file reads and literal text searches use
 relative paths and reject hidden components and symbolic links.
 Reads require a single-link regular file of at most 256 KiB.
 Search examines up to 64 files in one directory.
+Enable edits separately to create new UTF-8 files with write_file or
+replace a unique literal match with apply_patch.
+File creation refuses overwrites.
+Approve the local read for a patch, then review its diff before applying.
+Diff previews stay local.
+Tool arguments and outcomes are included in conversation history.
+Edits require a regular user, a user-owned parent directory and user-owned
+writable files without group or other write access.
+Each call accepts up to 4096 bytes of JSON arguments.
+Replacement preserves basic mode bits but may change extended metadata.
+Avoid concurrent writes.
+Changes persist even in temporary chats.
+Full shell access can change files independently of this setting.
+.Pp
 Read-only diagnostics run only pwd, id, uptime, uname -a and df -h.
 Full command mode enables shell commands, Git status and Git diff against HEAD.
 Each call needs separate approval.

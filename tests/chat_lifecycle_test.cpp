@@ -319,6 +319,19 @@ int main(int argc, char** argv) {
     require(g_application_register(G_APPLICATION(chat.app), nullptr, nullptr), "Application registration failed");
     chat.build();
     check_markdown(chat);
+    {
+      Job job;
+      job.settings = chat.settings;
+      ToolUse review{"edit", "apply_patch", "{}", "Path: example.txt", "@@ line 1 @@\n- old\n+ new\n"};
+      auto* cancel = g_cancellable_new();
+      require(g_main_context_acquire(nullptr), "Missing main context");
+      answer(GTK_RESPONSE_CANCEL);
+      require(!chat.confirm_tool(job, cancel, review, false), "Declined patch approved");
+      answer();
+      require(chat.confirm_tool(job, cancel, review, false), "Approved patch declined");
+      g_main_context_release(nullptr);
+      g_object_unref(cancel);
+    }
     const auto conversation = chat.selected;
     chat.new_thread(true);
     require(chat.current()->temporary, "Missing temporary mode");

@@ -474,7 +474,7 @@ std::string web(const Settings& settings, const std::string& query, GCancellable
   return search_result_text(data, brave);
 }
 }
-bool tools_enabled(const Settings& s) { return s.workspace_files || s.command_mode || s.man_page || s.file_search || s.system_information || s.package_queries || s.web_search; }
+bool tools_enabled(const Settings& s) { return s.workspace_files || s.workspace_edits || s.command_mode || s.man_page || s.file_search || s.system_information || s.package_queries || s.web_search; }
 namespace {
 std::optional<unsigned long long> leading_number(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
@@ -568,6 +568,10 @@ std::string tool_definitions(const Settings& s) {
       R"({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1,"maximum":262144}})", R"(["path"])");
   add(s.workspace_files, "search_files", "Search literal text in up to 64 small UTF-8 files directly in a workspace directory. Use . for root.",
       R"({"path":{"type":"string"},"query":{"type":"string"}})", R"(["path","query"])");
+  add(s.workspace_edits, "write_file", "Propose creating a new UTF-8 file under the workspace. No overwrites, no hidden paths. Keep JSON under 4096 bytes.",
+      R"({"path":{"type":"string"},"content":{"type":"string"}})", R"(["path","content"])");
+  add(s.workspace_edits, "apply_patch", "Propose replacing one unique literal old_text occurrence with new_text in a workspace file. Keep JSON under 4096 bytes.",
+      R"({"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}})", R"(["path","old_text","new_text"])");
   add(s.command_mode != 0, "run_shell_command", s.command_mode == 1 ?
       "Only exact diagnostics: pwd, id, uptime, uname -a, df -h. No additional arguments." :
       "Run a single printable ASCII /bin/sh command in the configured directory with approval. Limit 15 seconds.",
