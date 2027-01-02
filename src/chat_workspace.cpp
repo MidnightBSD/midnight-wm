@@ -10,6 +10,7 @@
 #include <csignal>
 #include <dirent.h>
 #include <fcntl.h>
+#include <filesystem>
 #include <memory>
 #include <poll.h>
 #include <stdexcept>
@@ -32,6 +33,15 @@ struct Fd {
   Fd(Fd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
   ~Fd() { if (fd >= 0) close(fd); }
 };
+// Only the user-selected root may contain aliases such as /home -> usr/home.
+// Model-supplied paths still go through descriptor-relative no-follow traversal.
+std::string resolve_workspace(const std::string& configured) {
+  std::error_code ec;
+  auto path = std::filesystem::canonical(configured, ec).string();
+  if (ec || path.size() < 2 || path.front() != '/' || sanitize_display_text(path) != path)
+    fail("Choose an accessible project directory other than the filesystem root.");
+  return path;
+}
 constexpr int folder_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 bool component(std::string_view name) {
   return !name.empty() && name.front() != '.' && name.size() <= 255 &&
@@ -429,18 +439,24 @@ std::string run_workspace_tool(const Settings& s, const ToolUse& tool, GCancella
   validate_workspace(s);
   if (!workspace_tool(tool.name) || s.workspace.empty() || !confirm) fail("Workspace tool or approval unavailable.");
   Arguments args(tool.arguments);
+  if (s.workspace.front() != '/') fail("Select an absolute project directory.");
+  const auto root_path = resolve_workspace(s.workspace);
+  Fd slash(open("/", folder_flags));
+  auto root = directory(slash.fd, std::string_view(root_path).substr(1), true);
   ToolUse review = tool;
-  review.result = "Working directory: " + s.workspace + "\n";
+  review.result = "Working directory: " + root_path + "\n";
+  if (root_path != s.workspace) review.result += "Configured path: " + s.workspace + "\n";
   const auto approve = [&] {
     check(cancel);
     if (!confirm(review, local)) fail("Tool declined by the user.");
     check(cancel);
+    if (resolve_workspace(s.workspace) != root_path)
+      fail("Workspace changed during approval. Review the new destination.");
+    auto current = directory(slash.fd, std::string_view(root_path).substr(1), true);
+    struct stat pinned{}, now{};
+    if (fstat(root.fd, &pinned) || fstat(current.fd, &now) || !same_file(pinned, now))
+      fail("Workspace directory replaced during approval.");
   };
-  auto root_path = std::string_view(s.workspace);
-  while (root_path.ends_with('/')) root_path.remove_suffix(1);
-  if (root_path.size() < 2 || root_path.front() != '/') fail("Select a project directory.");
-  Fd slash(open("/", folder_flags));
-  auto root = directory(slash.fd, root_path.substr(1), true);
   if (tool.name == "run_shell_command" || tool.name == "git_diff" || tool.name == "git_status") {
     auto argv = command(tool, args, s.command_mode);
     if (s.command_mode == 2) {

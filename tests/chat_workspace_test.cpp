@@ -33,7 +33,8 @@ int main() {
     char pattern[] = "/tmp/chat-workspace-XXXXXX";
     require(mkdtemp(pattern), "Cannot create temporary workspace");
     Temp tmp{pattern};
-    auto root = tmp.path / "project";
+    auto root = tmp.path / "usr/home/project";
+    fs::create_directory_symlink("usr/home", tmp.path / "home");
     fs::create_directories(root / "src");
     fs::permissions(root, fs::perms::owner_all);
     std::ofstream(root / "src/example") << "first\nneedle\n";
@@ -43,7 +44,8 @@ int main() {
     fs::create_hard_link(tmp.path / "outside", root / "hard");
     auto* cancel = g_cancellable_new();
     Settings s;
-    s.workspace = root.string();
+    s.workspace = (tmp.path / "home/project").string();
+    auto alias = s.workspace;
     bool allow = true;
     std::string review, diff;
     std::function<bool()> on_diff = [] { return true; };
@@ -72,7 +74,12 @@ int main() {
     for (auto cmd : {"pwd; id", "id -u", "df -h /", "uname -a | cat", "pwd\\nwhoami"})
       rejects([&] { shell(cmd); });
     rejects([&] { invoke("git_status"); });
-    require(shell("pwd").contains(root.string()), "Wrong working directory");
+    require(shell("pwd").contains(root.string()) && review.contains(root.string()) && review.contains(alias),
+        "Approval must show the configured alias and actual working directory");
+    fs::create_directory_symlink("/", tmp.path / "filesystem");
+    s.workspace = (tmp.path / "filesystem").string();
+    rejects([&] { shell("pwd"); });
+    s.workspace = alias;
     s.command_mode = 2;
     require(tool_definitions(s).contains("git_status"), "Git tool unavailable");
     allow = false;
@@ -122,6 +129,16 @@ int main() {
     rejects([&] { invoke("apply_patch", R"({"path":"new.txt","old_text":"e","new_text":"X"})"); });
     rejects([&] { invoke("apply_patch", R"({"path":"link","old_text":"private","new_text":"X"})"); });
     rejects([&] { invoke("apply_patch", R"({"path":"hard","old_text":"private","new_text":"X"})"); });
+    on_diff = [&] {
+      fs::create_directories(tmp.path / "other/project");
+      fs::remove(tmp.path / "home");
+      fs::create_directory_symlink("other", tmp.path / "home");
+      return true;
+    };
+    rejects(patch);
+    require(contents() == "one\ntwo\nthree\n", "Patch survived workspace redirection");
+    fs::remove(tmp.path / "home");
+    fs::create_directory_symlink("usr/home", tmp.path / "home");
     on_diff = [] { return false; };
     rejects(patch);
     require(diff == "@@ line 2 @@\n- two\n+ updated\n" && contents() == "one\ntwo\nthree\n", "Failed diff review");
