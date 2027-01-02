@@ -202,15 +202,19 @@ int main(int argc, char** argv) {
     Thread pending; pending.id = t.id; pending.messages.push_back({"user", "Use tools"});
     auto diagnostic = s;
     diagnostic.file_search = diagnostic.system_information = diagnostic.package_queries = diagnostic.web_search = false;
-    diagnostic.workspace = root.string();
+    auto temporary = pending;
+    temporary.temporary = true;
+    std::filesystem::create_directory_symlink(".", root / "home-alias");
+    diagnostic.workspace = (root / "home-alias").string();
     diagnostic.command_mode = 1;
     diagnostic.model = "fixture-diagnostic";
     bool prompted = false;
-    const auto ran = complete(diagnostic, pending, cancel, nullptr, [&](const ToolUse& preview, bool) {
+    const auto ran = complete(diagnostic, temporary, cancel, nullptr, [&](const ToolUse& preview, bool) {
       prompted = preview.result.contains("/bin/pwd") && preview.result.contains(root.string());
       return prompted;
     });
-    require(prompted && ran.messages.back().tools.at(0).result.contains("Exit 0"), "Diagnostic approval failed");
+    require(prompted && ran.temporary && ran.messages.back().tools.at(0).result.contains(root.string()),
+        "Temporary chat failed to run a diagnostic through a workspace alias");
     const auto skipped = complete(diagnostic, pending, cancel);
     require(skipped.messages.back().tools.at(0).result.contains("unavailable"), "Missing approval ran diagnostic");
     manual.model = "fixture-manual";

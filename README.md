@@ -204,6 +204,9 @@ instead of being silently truncated.
 
 **Settings → Workspace** selects a trusted project folder per server. File
 access, edits and commands have separate controls. Each call requires approval.
+The configured folder can use a symlink such as `/home` on MidnightBSD.
+Chat shows the resolved directory when asking for approval and cancels the
+call if the destination changes during review.
 Review the arguments and destination before sharing local data. Expand
 a recent workspace tool in the transcript to see its arguments and result.
 
