@@ -94,7 +94,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n')
             return
-        if model == 'fixture-large':
+        if model == 'fixture-manual':
+            assert [tool['function']['name'] for tool in request['tools']] == ['man_page']
+            name, args = 'man_page', '{"name":"ls","section":"1"}'
+        elif model == 'fixture-large':
             name, args = 'web_search', '{"query":"large"}'
         elif model == 'fixture-loop':
             name, args = 'system_information', '{}'

@@ -74,7 +74,24 @@ if Brave is selected. **Refresh models** fills the editable model dropdown from
 is unavailable. The protocol follows the [Ollama compatibility API](https://docs.ollama.com/api/openai-compatibility)
 and [llama.cpp server API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 
-Conversations appear on the left. **Ctrl+Enter** sends; Enter adds a newline.
+Use **Search all chats** (**Ctrl+Shift+F**) to find titles, messages and tool
+results across conversations, including archived and temporary chats. Clearing
+the search returns to the active or archived list. Use **Manage** to rename,
+pin, archive or restore the selected conversation. Pinned chats appear first.
+Archiving keeps the transcript on disk. Temporary chats stay in memory.
+
+**Manage** also exports Markdown or plain text. Exports contain the conversation
+title and selected messages. They omit drafts, internal summaries, alternate
+replies and separate tool traces. Messages can still quote private data.
+Exporting a temporary chat requires confirmation.
+
+Use **Copy response** to copy a reply or **Bottom** to resume following new
+text. **Branch** below an earlier reply or **Branch from here** on a message’s
+right-click menu starts an independent chat through that message. Branching
+from a question leaves it ready for retry or editing. Branches preserve context
+resets and temporary mode. They start with fresh send permissions.
+
+**Ctrl+Enter** sends. Enter adds a newline.
 **Stop** cancels generation. **Send / Retry** with an empty input retries an
 unanswered message. Replacement text edits that pending message. The **Retry**
 button beneath the message leaves any draft in the editor alone.
@@ -84,8 +101,9 @@ the current question and answer until the new reply succeeds. Use the arrows
 to choose which version goes into follow-up requests. Each turn can have up
 to 32 versions, including its tool results. **View versions** opens a read-only
 history for earlier turns. Retries use the usual permissions and budgets.
-History containing versions or timestamps uses format 2. Chat still reads
-format 1. Older builds reject format 2 to prevent loss of saved versions.
+Chat reads history formats 1–3. Timestamps and alternate replies require
+format 2. Renamed, pinned, archived or branched conversations require format 3.
+Older clients reject unsupported history formats to prevent data loss.
 
 New messages show their date and time in local time. Older messages without a
 timestamp stay undated. **Find** (**Ctrl+F**) searches the displayed conversation
@@ -162,6 +180,10 @@ Tool outputs are treated as data and never executed as instructions.
 - **File search** searches the locate database for literal filename matches and
   returns up to 20 currently readable paths. It does not read file contents;
   an absent or stale database can affect results.
+- **Local manual pages** enables the read-only `man_page` tool. Ask for a
+  page by name and optional section, such as `ls(1)`. The tool uses `mandoc`
+  on installed system manuals. Each approved lookup returns at most 8 KiB.
+  A long result includes the starting line for the next lookup.
 - **System information** reports OS, architecture, online CPUs and load, plus
   native BSD CPU model, physical memory and uptime where available. It excludes
   hostnames, environment variables, usernames and process listings.

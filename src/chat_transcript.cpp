@@ -91,7 +91,7 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
   std::vector<InlineWidget> widgets;
   std::size_t headers = 0;
   markdown = formatted;
-  replies.clear();
+  messages.clear();
   history_links.clear();
   actions.clear();
   std::string text;
@@ -154,7 +154,7 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
         }
         append(reply.text);
       } else append(m.text);
-      if (assistant) replies.push_back({begin, pos, i});
+      messages.push_back({begin, pos, i});
       if (controls && thread->messages.size() - i <= 128) {
         if (auto* row = controls(i)) widgets.push_back({pos + 1, row, false});
       }
@@ -196,7 +196,7 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
     end += std::lower_bound(inserted.begin(), inserted.end(), end) - inserted.begin();
   };
   for (auto& link : history_links) adjust(link.begin, link.end);
-  for (auto& reply : replies) adjust(reply.begin, reply.end);
+  for (auto& message : messages) adjust(message.begin, message.end);
   for (auto& span : styles) {
     adjust(span.begin, span.end);
     apply(std::move(span), 0);
@@ -251,6 +251,33 @@ void Transcript::update_preview(const std::string& source, std::string_view delt
   for (auto& span : reply.spans) apply(std::move(span), preview_start + label.size());
 }
 
+std::size_t Transcript::message_at(int offset) const {
+  for (const auto& range : messages)
+    if (range.begin <= offset && offset < range.end) return range.index;
+  return messages.size();
+}
+
+// Use the selected transcript only. Internal summaries, alternative replies
+// and raw tool traces can contain data the user did not intend to share.
+std::string export_transcript(const Thread& thread, bool markdown) {
+  std::string result = (markdown ? "# " : "") + thread.title + "\n";
+  for (const auto& message : thread.messages) {
+    const bool assistant = message.role == "assistant";
+    result += markdown ? "\n## " : "\n";
+    result += assistant ? "Assistant\n\n" : "You\n\n";
+    if (assistant && !markdown) result += format_reply(message.text).text;
+    else if (!assistant && markdown) {
+      result += "    ";
+      for (char c : message.text) {
+        result += c;
+        if (c == '\n') result += "    ";
+      }
+    } else result += message.text;
+    result += '\n';
+  }
+  return result;
+}
+
 std::size_t Transcript::version_at(int offset) const {
   for (const auto& link : history_links)
     if (link.begin <= offset && offset < link.end) return link.index;
@@ -268,9 +295,11 @@ void Transcript::populate(GtkMenuShell* menu, const Thread& thread, int offset) 
     if (const auto url = link(offset); !url.empty()) copy_item(menu, "Copy link address", url);
     return;
   }
-  for (const auto& reply : replies) {
-    if (offset < reply.begin || offset >= reply.end || reply.index >= thread.messages.size()) continue;
-    copy_item(menu, "Copy Markdown", thread.messages[reply.index].text);
+  const auto index = message_at(offset);
+  if (index < thread.messages.size() && thread.messages[index].role == "assistant") {
+    const auto& text = thread.messages[index].text;
+    copy_item(menu, "Copy Markdown", text);
+    copy_item(menu, "Copy response", markdown ? format_reply(text).text : text);
     for (const auto& span : actions) {
       if (offset < span.begin || offset >= span.end) continue;
       if (!span.destination.empty()) copy_item(menu, "Copy link address", span.destination);
@@ -283,7 +312,6 @@ void Transcript::populate(GtkMenuShell* menu, const Thread& thread, int offset) 
         g_free(code);
       }
     }
-    break;
   }
 }
 }

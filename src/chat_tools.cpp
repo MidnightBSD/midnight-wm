@@ -14,6 +14,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -234,19 +235,14 @@ std::string packages(const std::string& query, bool installed, GCancellable* can
   if (rows == 20) result += "Showing at most 20 matches. Narrow the query to refine results.\n";
   return result;
 }
-#if defined(__linux__) || (defined(__FreeBSD__) && !defined(__MidnightBSD__))
-bool contains_ci(std::string_view haystack, std::string_view needle) {
-  if (needle.empty()) return true;
-  if (needle.size() > haystack.size()) return false;
-  return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(), [](char a, char b) {
-    return g_ascii_tolower(static_cast<gchar>(a)) == g_ascii_tolower(static_cast<gchar>(b));
-  }) != haystack.end();
-}
-std::string run_package_command(GCancellable* cancel, const char* const argv[], const char* unavailable_error) {
+std::string run_readonly_command(GCancellable* cancel, const char* const argv[], const char* unavailable_error,
+    std::size_t limit = 32 * 1024 * 1024, const char* directory = nullptr) {
   Deadline deadline(cancel);
   GError* err = nullptr;
-  Object<GSubprocess> child{g_subprocess_newv(argv,
-      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE), &err)};
+  Object<GSubprocessLauncher> launcher{g_subprocess_launcher_new(
+      static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE))};
+  if (directory) g_subprocess_launcher_set_cwd(launcher.get(), directory);
+  Object<GSubprocess> child{g_subprocess_launcher_spawnv(launcher.get(), argv, &err)};
   if (!child) {
     g_clear_error(&err);
     fail(unavailable_error);
@@ -259,7 +255,7 @@ std::string run_package_command(GCancellable* cancel, const char* const argv[], 
     auto n = g_input_stream_read(stream, buffer, sizeof(buffer), deadline.token.get(), nullptr);
     if (n < 0) { failed = true; break; }
     if (n == 0) break;
-    if (data.size() + static_cast<std::size_t>(n) > 32 * 1024 * 1024) { oversized = true; break; }
+    if (data.size() + static_cast<std::size_t>(n) > limit) { oversized = true; break; }
     data.append(buffer, static_cast<std::size_t>(n));
   }
   if (failed || oversized) g_subprocess_force_exit(child.get());
@@ -268,10 +264,93 @@ std::string run_package_command(GCancellable* cancel, const char* const argv[], 
     g_subprocess_wait(child.get(), nullptr, nullptr);
     failed = true;
   }
-  if (failed) fail("Package query stopped or timed out.");
-  if (oversized) fail("Package list exceeded 32 MiB.");
+  if (failed) fail("Local query stopped or timed out.");
+  if (oversized) fail("Local query exceeded the output limit.");
   if (!g_subprocess_get_successful(child.get())) fail(unavailable_error);
   return data;
+}
+std::string man_page(JsonObject* o, GCancellable* cancel) {
+  only(o, {"name", "section", "start_line"});
+  const auto name = field(o, "name");
+  const auto section = field(o, "section", true);
+  if (name.empty() || name.size() > 96 || !g_ascii_isalnum(name.front()) || name.contains("..") ||
+      name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-") != std::string::npos)
+    fail("Give a manual page name without options, spaces or paths.");
+  if (json_object_has_member(o, "section") && (section.empty() || section.size() > 5 ||
+      section.front() < '1' || section.front() > '9' ||
+      !std::all_of(section.begin(), section.end(), [](unsigned char c) { return g_ascii_isalnum(c); })))
+    fail("Invalid manual section.");
+  std::size_t start = 1;
+  if (json_object_has_member(o, "start_line")) {
+    auto* value = json_object_get_member(o, "start_line");
+    if (!JSON_NODE_HOLDS_VALUE(value) || json_node_get_value_type(value) != G_TYPE_INT64 ||
+        json_node_get_int(value) < 1 || json_node_get_int(value) > 100000) fail("Invalid manual starting line.");
+    start = json_node_get_int(value);
+  }
+  // Only installed manuals. No PATH, MANPATH, pager, shell, or user-supplied filenames.
+  std::string path, found, directory;
+  for (char digit : std::string_view("182345679")) {
+    if (!section.empty() && section.front() != digit) continue;
+    const auto suffix = section.empty() ? std::string(1, digit) : section;
+    for (const char* root : {"/usr/share/man", "/usr/local/share/man", "/usr/local/man"}) {
+      for (const char* compression : {"", ".gz"}) {
+        const auto file = std::string(root) + "/man" + digit + "/" + name + "." + suffix + compression;
+        std::error_code ec;
+        auto resolved = std::filesystem::canonical(file, ec);
+        if (ec || resolved.parent_path() != std::filesystem::path(root) / ("man" + std::string(1, digit))) continue;
+        struct stat st{};
+        if (stat(resolved.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
+            (st.st_mode & 0022) || st.st_size > 4 * 1024 * 1024) continue;
+        directory = root;
+        path = resolved.string();
+        found = suffix;
+        break;
+      }
+      if (!path.empty()) break;
+    }
+    if (!path.empty()) break;
+  }
+  if (path.empty()) fail("No installed manual page found for that name and section.");
+  const char* formatter = access("/usr/bin/mandoc", X_OK) == 0 ? "/usr/bin/mandoc" : "/usr/local/bin/mandoc";
+  const char* argv[]{formatter, "-T", "ascii", path.c_str(), nullptr};
+  // Resolve relative roff includes against the manual tree, never the working directory.
+  auto raw = run_readonly_command(cancel, argv, "Cannot format the manual page. Check that mandoc is installed.",
+      4 * 1024 * 1024, directory.c_str());
+  if (!raw.ends_with('\n')) raw += '\n';
+  std::string result = name + "(" + found + ")\n";
+  std::size_t number = 1;
+  std::string line;
+  for (char c : raw) {
+    if (c == '\n') {
+      if (number >= start) {
+        if (line.size() > output_limit - 256) {
+          line.resize(output_limit - 256);
+          line += " [line truncated]";
+        }
+        if (result.size() + line.size() + 80 > output_limit) {
+          if (number <= 100000)
+            result += "[Truncated. Continue with start_line " + std::to_string(number) + ".]\n";
+          else result += "[Truncated at the manual line limit.]\n";
+          return result;
+        }
+        result += line + "\n";
+      }
+      line.clear();
+      ++number;
+    } else if (c == '\b') {
+      if (!line.empty()) line.pop_back();
+    } else if (c == '\t' || g_ascii_isprint(c)) line += c;
+  }
+  if (number <= start) fail("No text at that line of the manual.");
+  return result;
+}
+#if defined(__linux__) || (defined(__FreeBSD__) && !defined(__MidnightBSD__))
+bool contains_ci(std::string_view haystack, std::string_view needle) {
+  if (needle.empty()) return true;
+  if (needle.size() > haystack.size()) return false;
+  return std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(), [](char a, char b) {
+    return g_ascii_tolower(static_cast<gchar>(a)) == g_ascii_tolower(static_cast<gchar>(b));
+  }) != haystack.end();
 }
 template<class ParseLine>
 std::string format_package_list(const std::string& raw, const std::string& query, bool installed, bool count_only, ParseLine&& parse_line) {
@@ -320,10 +399,10 @@ std::string apt_packages(const std::string& query, bool installed, GCancellable*
   std::string raw;
   if (installed) {
     const char* const argv[] = {paths.dpkg_query.c_str(), "-W", "-f=${Package}\t${Version}\t${binary:Summary}\t${db:Status-Abbrev}\n", nullptr};
-    raw = run_package_command(cancel, argv, "Installed dpkg package database unavailable.");
+    raw = run_readonly_command(cancel, argv, "Installed dpkg package database unavailable.");
   } else {
     const char* const argv[] = {paths.apt_cache.c_str(), "search", ".", nullptr};
-    raw = run_package_command(cancel, argv, "APT package cache unavailable. Run apt update first.");
+    raw = run_readonly_command(cancel, argv, "APT package cache unavailable. Run apt update first.");
   }
   return format_package_list(raw, query, installed, count_only,
       [installed](std::string_view line, std::string_view& pkg, std::string_view& version, std::string_view& summary) {
@@ -349,7 +428,7 @@ std::string apt_packages(const std::string& query, bool installed, GCancellable*
 #elif defined(__FreeBSD__) && !defined(__MidnightBSD__)
 std::string pkg_packages(const std::string& query, bool installed, GCancellable* cancel, const ToolPaths& paths, bool count_only = false) {
   const char* const argv[] = {paths.pkg.c_str(), installed ? "query" : "rquery", "-a", "%n\t%v\t%c", nullptr};
-  const auto raw = run_package_command(cancel, argv,
+  const auto raw = run_readonly_command(cancel, argv,
       installed ? "Installed pkg database unavailable." : "Cached pkg repository catalog unavailable. Run pkg update first.");
   return format_package_list(raw, query, installed, count_only,
       [](std::string_view line, std::string_view& pkg, std::string_view& version, std::string_view& summary) {
@@ -395,7 +474,7 @@ std::string web(const Settings& settings, const std::string& query, GCancellable
   return search_result_text(data, brave);
 }
 }
-bool tools_enabled(const Settings& s) { return s.file_search || s.system_information || s.package_queries || s.web_search; }
+bool tools_enabled(const Settings& s) { return s.man_page || s.file_search || s.system_information || s.package_queries || s.web_search; }
 namespace {
 std::optional<unsigned long long> leading_number(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
@@ -483,6 +562,8 @@ std::string tool_definitions(const Settings& s) {
   };
   const char* query = R"({"query":{"type":"string","description":"Literal search text, at most 256 bytes"}})";
   add(s.file_search, "file_search", "Search indexed filenames on the user's desktop computer. Returns up to 20 readable paths, not file contents. Index may be stale.", query, R"(["query"])");
+  add(s.man_page, "man_page", "Read an installed manual page by name, for example ls or mport. Optionally select a section or continue at a line. Cite name(section).",
+      R"({"name":{"type":"string","maxLength":96},"section":{"type":"string","maxLength":5},"start_line":{"type":"integer","minimum":1,"maximum":100000}})", R"(["name"])");
   add(s.system_information, "system_information", "Read this desktop computer's OS, architecture, CPU, memory, disk space, uptime, process count and load. No arguments.", "{}", "[]");
 #if defined(__linux__)
   add(s.package_queries, "apt_search", "Search Debian/Ubuntu apt/dpkg packages by literal name or description text (no wildcards). Returns exact totals and a limited preview. For how many packages, use apt_count instead. Read-only.",
@@ -535,6 +616,7 @@ std::string execute_tool(const Settings& s, const std::string& name, const std::
   if (g_cancellable_is_cancelled(cancel)) fail("Tool call cancelled.");
   if (arguments.size() > 4096) fail("Tool arguments exceed 4096 bytes.");
   Json doc(arguments); auto* o = doc.object();
+  if (name == "man_page" && s.man_page) return man_page(o, cancel);
   if (name == "file_search" && s.file_search) { only(o, {"query"}); return locate(query(o), cancel, paths); }
   if (name == "system_information" && s.system_information) { only(o, {}); return system_information(); }
 #if defined(__linux__)

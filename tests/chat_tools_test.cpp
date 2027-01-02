@@ -40,6 +40,28 @@ int main(int argc, char** argv) {
       g_object_unref(cancel); return 0;
     }
     const std::filesystem::path root(argv[3]);
+    require(!tool_definitions(s).contains("man_page"), "Manual tool enabled by default");
+    rejects([&] { execute_tool(s, "man_page", R"({"name":"ls"})", cancel); });
+    Settings manual = s;
+    manual.system_information = manual.package_queries = false;
+    manual.man_page = true;
+    require(tools_enabled(manual) && tool_definitions(manual).contains("man_page"), "Missing manual tool");
+    for (auto args : {R"({"name":"../etc/passwd"})", R"({"name":"-x"})", R"({"name":"ls;id"})",
+        R"({"name":"ls","section":"1/.."})", R"({"name":"ls","path":"/tmp"})",
+        R"({"name":"ls","start_line":0})", R"({"name":"ls","start_line":"1"})"})
+      rejects([&] { execute_tool(manual, "man_page", args, cancel); });
+    save_settings(root / "manual/settings.json", manual);
+    require(load_settings(root / "manual/settings.json").man_page, "Manual tool setting lost");
+#if defined(__MidnightBSD__) || defined(__FreeBSD__)
+    if (std::filesystem::exists("/usr/share/man/man1/mport.1.gz"))
+      require(execute_tool(manual, "man_page", R"({"name":"mport"})", cancel).contains("mport(1)"),
+          "MidnightBSD mport manual not found");
+    const auto manual_text = execute_tool(manual, "man_page", R"({"name":"ls","section":"1"})", cancel);
+    require(manual_text.starts_with("ls(1)\n") && manual_text.contains("SYNOPSIS") && !manual_text.contains('\b') &&
+        manual_text.size() <= max_tool_result_bytes && manual_text.contains("start_line"), "Manual output invalid");
+    const auto later_lines = execute_tool(manual, "man_page", R"({"name":"ls","start_line":40})", cancel);
+    require(later_lines.starts_with("ls(1)") && later_lines != manual_text, "Manual continuation ignored");
+#endif
     require(proc_cpu_model("processor\t: 0\nvendor_id\t: Fixture\nmodel name\t: Fixture CPU @ 2.00GHz  \n") == "Fixture CPU @ 2.00GHz", "cpuinfo model");
     require(proc_cpu_model("Model\t\t: Raspberry Pi 4 Model B\r\n") == "Raspberry Pi 4 Model B", "cpuinfo arm model");
     require(proc_cpu_model("processor: 0\nflags: fpu\nmodel name\nmodel name:\n").empty(), "cpuinfo without model");
@@ -178,6 +200,16 @@ int main(int argc, char** argv) {
     compacted = complete(s, compacted, cancel, nullptr, permit);
     require(compacted.compacted > 0, "Tool context was not compacted");
     Thread pending; pending.id = t.id; pending.messages.push_back({"user", "Use tools"});
+    manual.model = "fixture-manual";
+    manual.url = s.url;
+    manual.token = s.token;
+    manual.authenticate = s.authenticate;
+    const auto refused = complete(manual, pending, cancel, nullptr, [](const ToolUse&, bool) { return false; });
+    require(refused.messages.back().tools.at(0).result.starts_with("Tool declined"), "Manual lookup skipped consent");
+#if defined(__MidnightBSD__) || defined(__FreeBSD__)
+    const auto looked_up = complete(manual, pending, cancel, nullptr, permit);
+    require(looked_up.messages.back().tools.at(0).result.starts_with("ls(1)"), "Manual tool loop failed");
+#endif
     s.file_search = s.system_information = s.package_queries = s.web_search = false;
     rejects([&] { complete(s, pending, cancel, nullptr, permit); });
     s.web_search = true; s.context = 4096; s.model = "fixture-large";

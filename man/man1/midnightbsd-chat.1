@@ -43,7 +43,27 @@ The base path defaults to /v1; /chat/completions is appended for chat
 requests.
 .Pp
 Select conversations on the left or create a new conversation.
-Control+Enter sends a message; Enter inserts a newline.
+Control+Shift+F searches titles, selected messages and tool results across
+all chats, including archived and temporary conversations.
+Manage lets you rename, pin or archive a conversation.
+Pinned conversations appear first.
+Choose Archived to browse archived conversations and Manage / Restore
+to return a conversation to the main list.
+.Pp
+Manage can export a conversation as Markdown or plain text.
+Exports include the title and selected messages, omitting alternate replies,
+drafts, separate tool traces and internal summaries.
+A reply may still contain private information.
+Temporary chats require confirmation before export.
+.Pp
+Use Copy response to copy a reply and Bottom to resume following the transcript.
+Right-click a message and choose Branch from here to copy the conversation
+through that message into a new chat.
+A branch retains context resets and temporary mode, with fresh send permissions.
+Branching from a question leaves it unanswered.
+.Pp
+Control+Enter sends a message.
+Enter inserts a newline.
 Control+F opens a case-insensitive search of the displayed transcript.
 Enter or F3 advances to the next match.
 Hold Shift to move backwards.
@@ -175,10 +195,15 @@ fees, discounts and taxes.
 The Tools settings tab optionally enables filename search, system
 information (OS, CPU, memory, disk space, process count and load), read-only
 mport (MidnightBSD), pkg (FreeBSD), or apt/dpkg (Debian/Ubuntu) package
-queries, and web search.
+queries, manual page lookup and web search.
 All tools are disabled by default.
 A tool-capable model is required when enabled.
 File search returns readable indexed paths without reading contents.
+The man_page tool accepts an installed page name, optional section and
+optional starting line.
+It uses mandoc to format plain or gzip-compressed pages in the system
+and local manual directories.
+An approved lookup returns at most 8 KiB and indicates where to continue.
 Package queries use the installed registry or cached index without updating
 either.
 A dedicated count tool returns the exact total; searches report exact totals
@@ -230,9 +255,10 @@ loopback asks for confirmation first.
 Endpoint, model, authentication and token limits (mode 0600).
 .It Pa $XDG_DATA_HOME/midnightbsd-chat/conversations.json
 Saved conversation transcripts and summaries (mode 0600).
-Chat reads version 1 histories and writes version 2 when timestamps or
-alternate replies are present.
-Older builds reject version 2 to avoid discarding those fields.
+Chat reads versions 1 through 3.
+Timestamps and alternate replies require version 2.
+Custom titles, pins and archive flags require version 3.
+Older builds reject unsupported formats to avoid losing data.
 .It Pa $XDG_DATA_HOME/midnightbsd-chat/daily-usage.json
 Local date and aggregate token count only (mode 0600).
 .El

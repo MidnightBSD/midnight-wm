@@ -250,9 +250,21 @@ try:
     key('ctrl+Return')
     permission('Send conversation', 'alt+r')
     until(lambda: len(threads()[0]['messages']) == 2, 'second conversation reply missing')
-    # Switch to the older conversation through the sidebar.
+    # Select the older conversation by a follow-up, rather than its title.
+    key('ctrl+shift+f')
+    type_text('WHAT IS MY NAME')
+    time.sleep(.5)
+    run('import', '-window', window, str(root / 'sidebar-search.png'))
+    key('ctrl+a'); key('BackSpace')
+    time.sleep(.3)
     g = geometry(window)
-    run('xdotool', 'mousemove', str(g['X'] + 90), str(g['Y'] + 185), 'click', '1')
+    run('xdotool', 'mousemove', str(g['X'] + 60), str(g['Y'] + 190), 'click', '1')
+    key('Home'); key('Down'); key('Return')
+    until(lambda: any(t['id'] == first_id and t.get('pinned') for t in threads()),
+          'Search or pin did not select the earlier chat', timeout=5)
+    run('xdotool', 'click', '1')
+    key('Home'); key('Down'); key('Return')
+    until(lambda: not any(t.get('pinned') for t in threads()), 'Unpin failed', timeout=5)
     run('import', '-window', window, str(root / 'chat.png'))
     key('alt+e')
     dialog = until(lambda: visible('Chat Settings'), 'settings missing')
