@@ -1,6 +1,7 @@
 // Copyright (c) 2027 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 #include "chat_attachments.hpp"
+#include "chat_tools.hpp"
 #include "display_text.hpp"
 #include "wallpaper.hpp"
 #include <algorithm>
@@ -115,9 +116,9 @@ Attachment image_file(std::string name, const std::string& data, const char* typ
 }
 }
 
-Attachment read_attachment(const std::filesystem::path& path, GCancellable* cancel) {
+Attachment read_attachment(const std::filesystem::path& path, GCancellable* cancel, const Project* project) {
   if (!path.is_absolute()) throw std::runtime_error("Choose a local file.");
-  File file{open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)};
+  File file{project ? open_project_attachment(*project, path) : open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)};
   struct stat st{};
   constexpr std::size_t limit = 8 * 1024 * 1024;
   if (file.fd < 0 || fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > off_t(limit))

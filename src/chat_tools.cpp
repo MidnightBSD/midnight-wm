@@ -554,6 +554,7 @@ void validate_tool_settings(const Settings& s) {
     fail("SearXNG needs an HTTP(S) search URL such as http://localhost:8080/search, without credentials, query or fragment.");
 }
 std::string tool_definitions(const Settings& s) {
+  if (!s.project_id.empty()) validate_workspace(s);
   std::string result = "[";
   const auto add = [&](bool enabled, const char* name, const char* description, const char* properties, const char* required) {
     if (!enabled) return;
@@ -631,6 +632,7 @@ std::string search_result_text(const std::string& response, bool brave) {
 }
 std::string execute_tool(const Settings& s, const std::string& name, const std::string& arguments, GCancellable* cancel, const ToolPaths& paths) {
   if (g_cancellable_is_cancelled(cancel)) fail("Tool call cancelled.");
+  if (!s.project_id.empty()) fail("Server tools are disabled for projects.");
   if (arguments.size() > 4096) fail("Tool arguments exceed 4096 bytes.");
   Json doc(arguments); auto* o = doc.object();
   if (name == "man_page" && s.man_page) return man_page(o, cancel);

@@ -87,6 +87,57 @@ int main() {
     require(!fs::exists(root / "forbidden") && review.contains("touch forbidden") &&
         review.contains(root.string()), "Declined command ran or preview missing");
     allow = true;
+    {
+      auto first = new_project("Read only", alias);
+      first.reads = true;
+      auto other = tmp.path / "separate";
+      fs::create_directory(other);
+      fs::permissions(other, fs::perms::owner_all);
+      auto second = new_project("Edits", other);
+      second.edits = true;
+      auto profiles = load_server_profiles(tmp.path / "profiles.json");
+      profiles.projects = {first, second};
+      profiles.selected_project = first.id;
+      save_server_profiles(tmp.path / "profiles.json", profiles);
+      profiles = load_server_profiles(tmp.path / "profiles.json");
+      require(profiles.selected_project == first.id && profiles.project(first.id)->root == root.string(),
+          "Project alias or selection was lost");
+      auto invalid = profiles;
+      invalid.projects.push_back(new_project("Nested", root / "src"));
+      rejects([&] { save_server_profiles(tmp.path / "profiles.json", invalid); });
+      invalid.projects.back() = new_project("Duplicate", root);
+      rejects([&] { save_server_profiles(tmp.path / "profiles.json", invalid); });
+      rejects([&] { new_project("Filesystem", fs::path("/")); });
+      rejects([&] { profiles.for_conversation(s, "missing"); });
+      const auto original = s;
+      s.file_search = s.system_information = s.web_search = s.man_page = s.package_queries = s.workspace_edits = true;
+      auto host = s;
+      s = profiles.for_conversation(host, first.id);
+      rejects([&] { save_settings(tmp.path / "wrong.json", s); });
+      require(s.command_mode == 0 && !s.workspace_edits && !s.file_search && !s.web_search &&
+          !s.package_queries && !s.system_information && !s.man_page && s.workspace_files, "Server grant leaked");
+      require(invoke("read_file", R"({"path":"src/example","start_line":2})") == "needle\n", "Project read failed");
+      rejects([&] { shell("pwd"); });
+      rejects([&] { invoke("git_diff"); });
+      rejects([&] { invoke("write_file", R"({"path":"file","content":"forbidden"})"); });
+      rejects([&] { invoke("read_file", R"({"path":"escape/outside"})"); });
+      rejects([&] { execute_tool(s, "system_information", "{}", cancel); });
+      close(open_project_attachment(first, fs::path(alias) / "src/example"));
+      for (auto bad : {root / "link", root / "hard", root / "escape/outside", tmp.path / "outside"})
+        rejects([&] { close(open_project_attachment(first, bad)); });
+      fs::rename(root, tmp.path / "previous");
+      fs::create_directory(root);
+      rejects([&] { invoke("list_directory", R"({"path":"."})"); });
+      rejects([&] { close(open_project_attachment(first, root / "src/example")); });
+      fs::remove(root);
+      fs::rename(tmp.path / "previous", root);
+      s = profiles.for_conversation(host, second.id);
+      rejects([&] { invoke("list_directory", R"({"path":"."})"); });
+      rejects([&] { invoke("write_file", R"({"path":"../outside","content":"forbidden"})"); });
+      require(invoke("write_file", R"({"path":"file","content":"project two"})").starts_with("Created") &&
+          fs::exists(other / "file") && !fs::exists(root / "file"), "Wrote into a different project");
+      s = original;
+    }
     setenv("CHAT_SECRET_TEST", "parent-private", 1);
     require(!shell("env").contains("parent-private"), "Leaked process environment");
     auto result = shell("echo out; echo err >&2; exit 7");

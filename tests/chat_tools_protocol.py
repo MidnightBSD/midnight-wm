@@ -94,7 +94,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n')
             return
-        if model == 'fixture-diagnostic':
+        if model == 'fixture-project':
+            assert {t['function']['name'] for t in request['tools']} == {'read_file', 'list_directory', 'search_files'}
+            assert 'chat-tools-' not in json.dumps(request)
+            name, args = 'read_file', '{"path":"example.txt"}'
+        elif model == 'fixture-diagnostic':
             assert [tool['function']['name'] for tool in request['tools']] == ['run_shell_command']
             name, args = 'run_shell_command', '{"command":"pwd"}'
         elif model == 'fixture-manual':

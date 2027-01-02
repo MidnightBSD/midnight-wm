@@ -41,6 +41,8 @@ struct Settings {
   std::string tls_ca_file;
   bool ignore_tls_errors{};
   bool streaming{true};
+  // Request-only binding. Server profiles never store project permissions here.
+  std::string project_id, project_identity;
   std::string workspace;
   bool workspace_files{}, workspace_edits{};
   int command_mode{}; // 0 disabled, 1 fixed diagnostics, 2 arbitrary commands with approval
@@ -76,7 +78,17 @@ struct ServerProfile {
   std::string id, name;
   Settings settings;
 };
+struct Project {
+  std::string id, name, root, identity;
+  bool reads{}, edits{};
+};
+inline constexpr std::size_t max_projects = 128;
+Project new_project(std::string name, const std::filesystem::path& folder);
 struct ServerProfiles {
+  std::vector<Project> projects;
+  std::string selected_project;
+  const Project* project(const std::string& id) const;
+  Settings for_conversation(const Settings& server, const std::string& project_id) const;
   std::string selected;
   std::vector<ServerProfile> servers;
   std::map<std::string, std::string> prompts;
@@ -126,6 +138,7 @@ struct Thread {
   bool can_regenerate() const {
     return messages.size() >= compacted + 2 && messages.size() % 2 == 0;
   }
+  std::string project_id;
   bool pinned{}, archived{}, renamed{};
   void update_title();
   Thread branch(std::size_t index) const;

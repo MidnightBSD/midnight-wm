@@ -6,6 +6,6 @@
 
 namespace midnight::chat {
 inline constexpr std::size_t max_attachments = 4;
-Attachment read_attachment(const std::filesystem::path& path, GCancellable* cancel);
+Attachment read_attachment(const std::filesystem::path& path, GCancellable* cancel, const Project* project = nullptr);
 GtkWidget* attachment_preview(const Attachment& file);
 }

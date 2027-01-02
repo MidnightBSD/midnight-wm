@@ -43,8 +43,30 @@ The base path defaults to /v1; /chat/completions is appended for chat
 requests.
 .Pp
 Select conversations on the left or create a new conversation.
-Control+Shift+F searches titles, selected messages and tool results across
-all chats, including archived and temporary conversations.
+Choose New project from the sidebar selector to bind a named project
+to a directory.
+Choose separate, non-overlapping folders.
+Use the adjacent project settings button to change permissions.
+Reads and reviewed edits start disabled and are granted independently.
+Branches and temporary chats stay in the selected project.
+Control+Shift+F searches the current list, including archived and temporary
+conversations.
+.Pp
+Project chats permit only approved file tools within their directory.
+Attachments require read access and must come from that directory.
+Revoking reads discards queued attachments.
+Patches require approval to read the original and review the changes.
+Shell commands, Git helpers and server-wide tools are unavailable in projects.
+The selected model server still receives approved content.
+The file sandbox applies to Chat tools only.
+Server profiles, usage counters and saved prompts are shared.
+.Pp
+Chat checks the project directory identity before file access.
+If the folder is replaced, confirm the new binding in project settings.
+Removing a project leaves its files intact and disconnects the history.
+Disconnected chats remain available for viewing, export and deletion.
+No project contains unassigned chats and uses the server tool settings.
+.Pp
 Manage lets you rename, pin or archive a conversation.
 Pinned conversations appear first.
 Choose Archived to browse archived conversations and Manage / Restore
@@ -267,7 +289,7 @@ notice if the model provides no final answer.
 Output is bounded and explicitly truncated when needed to fit context.
 Stop also cancels tools.
 .Pp
-The Workspace tab sets a trusted working directory per server.
+The Workspace tab sets a working directory for unassigned chats per server.
 Chat resolves symbolic links in that setting and shows the destination
 before approval.
 A change of destination during review cancels the call.

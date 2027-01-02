@@ -63,6 +63,16 @@ Fd directory(int root, std::string_view path, bool workspace = false) {
     path.remove_prefix(end + 1);
   }
 }
+std::string directory_identity(int fd) {
+  struct stat st{};
+  if (fstat(fd, &st) || !S_ISDIR(st.st_mode)) fail("Project folder unavailable.");
+  return std::to_string(static_cast<std::uintmax_t>(st.st_dev)) + ":" +
+      std::to_string(static_cast<std::uintmax_t>(st.st_ino));
+}
+void check_binding(int fd, const std::string& identity) {
+  if (identity.empty() || directory_identity(fd) != identity)
+    fail("The project folder changed. Check its location and rebind it in project settings.");
+}
 std::pair<Fd, std::string> parent_of(int root, const std::string& path) {
   auto slash = path.rfind('/');
   auto name = path.substr(slash == path.npos ? 0 : slash + 1);
@@ -422,7 +432,43 @@ std::vector<std::string> command(const ToolUse& tool, const Arguments& args, int
   return argv;
 }
 }
+Project new_project(std::string name, const std::filesystem::path& folder) {
+  if (!folder.is_absolute()) fail("Choose an absolute project folder.");
+  auto path = resolve_workspace(folder.string());
+  Fd slash(open("/", folder_flags));
+  auto root = directory(slash.fd, std::string_view(path).substr(1), true);
+  auto* uuid = g_uuid_string_random();
+  Project project{uuid, std::move(name), path, directory_identity(root.fd)};
+  g_free(uuid);
+  return project;
+}
+int open_project_attachment(const Project& project, const std::filesystem::path& path) {
+  if (!project.reads || !path.is_absolute() || resolve_workspace(project.root) != project.root)
+    fail("Project attachments require read access to the original project folder.");
+  Fd slash(open("/", folder_flags));
+  auto root = directory(slash.fd, std::string_view(project.root).substr(1), true);
+  check_binding(root.fd, project.identity);
+  // Accept a desktop alias of the root, but never resolve a symlink below it.
+  auto base = path.parent_path();
+  while (base != base.root_path()) {
+    std::error_code ec;
+    if (std::filesystem::canonical(base, ec) == project.root && !ec) break;
+    base = base.parent_path();
+  }
+  if (base == base.root_path()) fail("Choose a file inside this project.");
+  auto [parent, name] = parent_of(root.fd, path.lexically_relative(base).string());
+  struct stat st{};
+  if (fstatat(parent.fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode))
+    fail("Only project files can be attached.");
+  Fd file(openat(parent.fd, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
+  if (fstat(file.fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1)
+    fail("Linked files cannot be attached in projects.");
+  return std::exchange(file.fd, -1);
+}
 void validate_workspace(const Settings& s) {
+  if (!s.project_id.empty() && (s.project_identity.empty() || s.command_mode || s.file_search ||
+      s.system_information || s.man_page || s.package_queries || s.web_search))
+    fail("Project chats only allow project file tools.");
   if (s.command_mode < 0 || s.command_mode > 2) fail("Invalid command mode.");
   if (s.workspace.size() > 1024 || sanitize_display_text(s.workspace) != s.workspace)
     fail("Invalid workspace path.");
@@ -443,6 +489,10 @@ std::string run_workspace_tool(const Settings& s, const ToolUse& tool, GCancella
   const auto root_path = resolve_workspace(s.workspace);
   Fd slash(open("/", folder_flags));
   auto root = directory(slash.fd, std::string_view(root_path).substr(1), true);
+  if (!s.project_id.empty()) {
+    if (root_path != s.workspace) fail("Project folder redirected. Check project settings.");
+    check_binding(root.fd, s.project_identity);
+  }
   ToolUse review = tool;
   review.result = "Working directory: " + root_path + "\n";
   if (root_path != s.workspace) review.result += "Configured path: " + s.workspace + "\n";
