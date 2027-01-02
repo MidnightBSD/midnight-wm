@@ -6,9 +6,10 @@
 #include <gtk/gtk.h>
 
 namespace midnight::chat {
+std::string export_transcript(const Thread& thread, bool markdown);
 class Transcript {
-  struct ReplyRange { int begin, end; std::size_t index; };
-  std::vector<ReplyRange> replies, history_links;
+  struct MessageRange { int begin, end; std::size_t index; };
+  std::vector<MessageRange> messages, history_links;
   std::vector<TextSpan> actions;
   GtkTextView* view{};
   GtkTextBuffer* buffer{};
@@ -23,6 +24,7 @@ public:
   void render(const Thread* thread, bool formatted, const Controls& controls = {});
   void clear_preview();
   void update_preview(const std::string& source, std::string_view delta);
+  std::size_t message_at(int offset) const;
   std::size_t version_at(int offset) const;
   std::string link(int offset) const;
   void populate(GtkMenuShell* menu, const Thread& thread, int offset) const;

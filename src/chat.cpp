@@ -90,6 +90,7 @@ struct Chat {
   // the newest message while GtkTextView lays the replaced buffer out; the
   // user scrolling away clears it until the next render.
   GtkAdjustment* transcript_scroll{};
+  GtkWidget *search_chats{}, *archived{}, *manage{}, *pin_item{}, *archive_item{};
   GtkWidget *find_bar{}, *find_entry{}, *find_result{};
   bool follow_transcript{}, scrolling_transcript{};
   std::vector<Thread> threads;
@@ -202,6 +203,11 @@ struct Chat {
     gtk_widget_set_sensitive(refresh, settings_ok && !busy);
     gtk_widget_set_sensitive(settings_button, settings_ok && !busy);
     gtk_widget_set_sensitive(model, settings_ok && !busy);
+    auto* thread = current();
+    gtk_widget_set_sensitive(manage, history_ok && thread && !busy);
+    gtk_menu_item_set_label(GTK_MENU_ITEM(pin_item), thread && thread->pinned ? "Unpin" : "Pin");
+    gtk_menu_item_set_label(GTK_MENU_ITEM(archive_item), thread && thread->archived ? "Restore" : "Archive");
+    gtk_widget_set_sensitive(input, thread != nullptr);
     gtk_widget_set_sensitive(remove, history_ok && current() && selected != active);
     gtk_widget_set_sensitive(reset, history_ok && current() && selected != active);
     gtk_widget_set_sensitive(compact_button, history_ok && !busy && current() &&
@@ -265,13 +271,29 @@ struct Chat {
         gtk_adjustment_get_upper(transcript_scroll) - gtk_adjustment_get_page_size(transcript_scroll));
     scrolling_transcript = false;
   }
-  void rebuild() {
+  void rebuild(bool refresh = true) {
     rebuilding = true;
+    const std::string query = gtk_entry_get_text(GTK_ENTRY(search_chats));
+    const bool archive = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(archived));
+    std::vector<const Thread*> visible;
+    for (const auto& t : threads)
+      if (query.empty() ? t.archived == archive : t.matches(query)) visible.push_back(&t);
+    std::stable_partition(visible.begin(), visible.end(), [](auto* t) { return t->pinned; });
+    if (std::none_of(visible.begin(), visible.end(), [&](auto* t) { return t->id == selected; })) {
+      select(visible.empty() ? "" : visible.front()->id);
+      refresh = true;
+    }
     auto* children = gtk_container_get_children(GTK_CONTAINER(list));
     for (auto* p = children; p; p = p->next) gtk_widget_destroy(GTK_WIDGET(p->data));
     g_list_free(children);
-    for (const auto& t : threads) {
-      auto* label = gtk_label_new((t.temporary ? "[Temporary] " + t.title : t.title).c_str());
+    for (const auto* item : visible) {
+      const auto& t = *item;
+      std::string title = t.pinned ? "★ " : "";
+      if (t.archived) title += "[Archived] ";
+      if (t.temporary) title += "[Temporary] ";
+      title += midnight::sanitize_display_text(t.title);
+      auto* label = gtk_label_new(title.c_str());
+      gtk_widget_set_tooltip_text(label, title.c_str());
       gtk_label_set_xalign(GTK_LABEL(label), 0);
       gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
       gtk_widget_set_margin_start(label, 8); gtk_widget_set_margin_end(label, 8);
@@ -281,7 +303,9 @@ struct Chat {
       gtk_container_add(GTK_CONTAINER(list), row);
       if (t.id == selected) gtk_list_box_select_row(GTK_LIST_BOX(list), GTK_LIST_BOX_ROW(row));
     }
-    gtk_widget_show_all(list); rebuilding = false; render();
+    gtk_widget_show_all(list);
+    rebuilding = false;
+    if (refresh) render();
   }
   void select(const std::string& id) {
     if (id != selected && find_bar) {
@@ -298,12 +322,96 @@ struct Chat {
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(input)),
         draft == drafts.end() ? "" : draft->second.c_str(), -1);
   }
-  void new_thread(bool temporary = false) {
+  void insert_thread(Thread t) {
     if (!history_ok) return;
-    char* id = g_uuid_string_random(); Thread t; t.id = id; t.temporary = temporary; g_free(id);
-    auto previous = selected; select(t.id); threads.insert(threads.begin(), std::move(t));
-    if (!temporary && !persist()) { threads.erase(threads.begin()); select(previous); }
-    rebuild(); gtk_widget_grab_focus(input);
+    threads.insert(threads.begin(), std::move(t));
+    if (!threads.front().temporary && !persist()) { threads.erase(threads.begin()); return; }
+    rebuilding = true;
+    gtk_entry_set_text(GTK_ENTRY(search_chats), "");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(archived), FALSE);
+    select(threads.front().id);
+    rebuild();
+    gtk_widget_grab_focus(input);
+  }
+  void new_thread(bool temporary = false) {
+    char* id = g_uuid_string_random();
+    Thread t; t.id = id; t.temporary = temporary; g_free(id);
+    insert_thread(std::move(t));
+  }
+  void branch_here(std::size_t index) {
+    auto* t = current();
+    if (!t || cancellable || index >= t->messages.size()) return;
+    insert_thread(t->branch(index));
+  }
+  enum class Metadata { Rename, Pin, Archive };
+  void change_metadata(Metadata action, const std::string& title = {}) {
+    auto* t = current();
+    if (!t || cancellable || !history_ok) return;
+    if (action == Metadata::Rename && (!has_message_text(title) || title.size() > max_title_bytes ||
+        midnight::sanitize_display_text(title) != title))
+      throw std::runtime_error("Use a visible, single-line conversation name of up to 256 bytes.");
+    const auto old_title = t->title;
+    const bool renamed = t->renamed;
+    if (action == Metadata::Rename) { t->title = title; t->renamed = true; }
+    if (action == Metadata::Pin) t->pinned = !t->pinned;
+    if (action == Metadata::Archive) t->archived = !t->archived;
+    if (!t->temporary && !persist()) {
+      t->title = old_title; t->renamed = renamed;
+      if (action == Metadata::Pin) t->pinned = !t->pinned;
+      if (action == Metadata::Archive) t->archived = !t->archived;
+      return;
+    }
+    rebuild(false);
+    sensitivity();
+  }
+  void rename_thread() {
+    if (!current() || cancellable) return;
+    const auto source = selected;
+    auto* d = gtk_dialog_new_with_buttons("Rename conversation", GTK_WINDOW(window), GTK_DIALOG_MODAL,
+        "_Cancel", GTK_RESPONSE_CANCEL, "_Rename", GTK_RESPONSE_OK, nullptr);
+    auto* entry = gtk_entry_new();
+    gtk_entry_set_width_chars(GTK_ENTRY(entry), 40);
+    gtk_entry_set_max_length(GTK_ENTRY(entry), max_title_bytes);
+    gtk_entry_set_text(GTK_ENTRY(entry), current()->title.c_str());
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+    gtk_container_set_border_width(GTK_CONTAINER(d), 10);
+    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(d))), entry);
+    gtk_widget_show(entry);
+    gtk_widget_grab_focus(entry);
+    while (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
+      const std::string title = gtk_entry_get_text(GTK_ENTRY(entry));
+      if (selected != source) break;
+      try { change_metadata(Metadata::Rename, title); break; }
+      catch (const std::exception& e) { error_dialog(e.what()); }
+    }
+    gtk_widget_destroy(d);
+  }
+  void export_thread(bool formatted) {
+    if (!current() || cancellable) return;
+    const auto id = selected;
+    if (current()->temporary && !confirm("Save a copy of this temporary conversation to disk?")) return;
+    auto* chooser = gtk_file_chooser_dialog_new(formatted ? "Export Markdown" : "Export plain text",
+        GTK_WINDOW(window), GTK_FILE_CHOOSER_ACTION_SAVE, "_Cancel", GTK_RESPONSE_CANCEL,
+        "_Export", GTK_RESPONSE_ACCEPT, nullptr);
+    gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(chooser), TRUE);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(chooser), TRUE);
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(chooser), formatted ? "conversation.md" : "conversation.txt");
+    GFile* file = nullptr;
+    if (gtk_dialog_run(GTK_DIALOG(chooser)) == GTK_RESPONSE_ACCEPT)
+      file = gtk_file_chooser_get_file(GTK_FILE_CHOOSER(chooser));
+    gtk_widget_destroy(chooser);
+    if (!file) return;
+    if (current() && selected == id) write_export(file, formatted);
+    g_object_unref(file);
+  }
+  void write_export(GFile* file, bool formatted) {
+    const auto data = export_transcript(*current(), formatted);
+    GError* error = nullptr;
+    const auto flags = static_cast<GFileCreateFlags>(G_FILE_CREATE_PRIVATE | G_FILE_CREATE_REPLACE_DESTINATION);
+    if (!g_file_replace_contents(file, data.data(), data.size(), nullptr, FALSE, flags, nullptr, nullptr, &error)) {
+      error_dialog(error->message); g_error_free(error);
+    } else message("Exported the selected messages without tool traces or alternate replies.");
   }
   // Keep long endpoints and untrusted arguments readable inside the screen.
   GtkWidget* permission_dialog(const char* title, const std::string& details) {
@@ -347,6 +455,7 @@ struct Chat {
     const auto& s = job.settings;
     const std::string name = web ? "web search" : midnight::sanitize_display_text(tool.name);
     std::string details = "Allow " + name + "?\n";
+    if (tool.name == "man_page") details += "Read an installed manual page using mandoc.\n";
     if (web) {
       details += "Query will be sent to " + (s.search_provider == "brave" ? std::string("Brave Search") : midnight::sanitize_display_text(s.search_url));
       if (local) details += "\nThis query may contain earlier local tool results.";
@@ -388,8 +497,10 @@ struct Chat {
     const auto result = gtk_dialog_run(GTK_DIALOG(d)); gtk_widget_destroy(d); return result == GTK_RESPONSE_OK;
   }
   void delete_thread() {
+    const auto source = selected;
     if (!current() || selected == active || !confirm(current()->temporary ?
         "Discard this temporary conversation?" : "Delete this conversation and its saved transcript?")) return;
+    if (source != selected) return;
     const bool temporary = current()->temporary;
     const auto old = threads;
     std::erase_if(threads, [&](const auto& t) { return t.id == selected; });
@@ -398,8 +509,10 @@ struct Chat {
     select(threads.empty() ? "" : threads.front().id); rebuild();
   }
   void reset_context() {
+    const auto source = selected;
     auto* t = current();
     if (!t || selected == active || !confirm("Start fresh context in this conversation? Earlier messages remain visible but will no longer be sent to the model.")) return;
+    if (source != selected) return;
     const auto old = *t; t->summary.clear(); t->summary_start = 0; t->summary_model.clear(); t->summary_context = 0;
     t->compacted = t->messages.size() - t->messages.size() % 2;
     t->retry_prompt.clear();
@@ -485,7 +598,7 @@ struct Chat {
     const bool pending = t.messages[index].role == "user";
     const auto history = t.versions.find(index);
     const bool editable = last && t.can_regenerate();
-    if (!(last && pending) && !editable && history == t.versions.end()) return nullptr;
+    if (pending && !last) return nullptr;
     auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
     turn_rows.push_back(row);
     const auto action = [&](const char* label, std::function<void()> fn) {
@@ -505,8 +618,17 @@ struct Chat {
       }), this);
       return b;
     };
+    if (!pending) {
+      action("Copy response", [this, index] {
+        const auto& raw = current()->messages[index].text;
+        auto text = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(markdown)) ? format_reply(raw).text : raw;
+        gtk_clipboard_set_text(gtk_widget_get_clipboard(transcript, GDK_SELECTION_CLIPBOARD), text.c_str(), -1);
+        message("Copied response.");
+      });
+      if (!last) action("Branch", [this, index] { branch_here(index); });
+    }
     if (!editable && !pending) {
-      action("View versions", [this, index] { view_versions(index); });
+      if (history != t.versions.end()) action("View versions", [this, index] { view_versions(index); });
       return row;
     }
     if (history != t.versions.end()) {
@@ -878,9 +1000,10 @@ struct Chat {
     };
     auto* rounds = limit("Maximum tool rounds per reply", initial.tool_rounds, 7);
     auto* calls = limit("Maximum tool calls per reply", initial.tool_calls, 8);
+    auto* manual = toggle("Local manual pages (read-only)", initial.man_page, 9);
     auto* disclosure = gtk_label_new("Tools are optional and run as your user. Local results are sent to the configured chat server. Web queries go to the selected search provider. Chat asks before each tool call. API keys are saved in private local settings. Package searches do not install, remove, or update packages. Temporary chats keep the transcript in memory only.");
     gtk_label_set_line_wrap(GTK_LABEL(disclosure), TRUE); gtk_label_set_max_width_chars(GTK_LABEL(disclosure), 58);
-    gtk_grid_attach(GTK_GRID(tools), disclosure, 0, 9, 2, 1);
+    gtk_grid_attach(GTK_GRID(tools), disclosure, 0, 10, 2, 1);
     auto* usage = gtk_grid_new();
     gtk_container_set_border_width(GTK_CONTAINER(usage), 16);
     gtk_grid_set_row_spacing(GTK_GRID(usage), 12);
@@ -967,6 +1090,7 @@ struct Chat {
         next.tool_calls = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(calls));
         next.file_search = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(files));
         next.system_information = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(system));
+        next.man_page = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(manual));
         next.package_queries = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(packages));
         next.web_search = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(web));
         next.search_provider = gtk_combo_box_get_active_id(GTK_COMBO_BOX(provider));
@@ -1144,6 +1268,52 @@ struct Chat {
       catch (const std::exception& error) { self.error_dialog(error.what()); }
     }), this); return w;
   }
+  void build_management(GtkWidget* side) {
+    search_chats = gtk_search_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(search_chats), "Search all chats");
+    gtk_entry_set_width_chars(GTK_ENTRY(search_chats), 12);
+    gtk_entry_set_max_length(GTK_ENTRY(search_chats), 256);
+    gtk_widget_set_tooltip_text(search_chats, "Search titles, messages and tool results, including archived chats (Ctrl+Shift+F)");
+    accessible(search_chats, "Search all conversations");
+    gtk_box_pack_start(GTK_BOX(side), search_chats, FALSE, FALSE, 0);
+    g_signal_connect(search_chats, "search-changed", G_CALLBACK(+[](GtkSearchEntry*, gpointer p) {
+      auto& s = *static_cast<Chat*>(p);
+      if (s.window && !s.rebuilding) s.rebuild(false);
+    }), this);
+    auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_pack_start(GTK_BOX(side), actions, FALSE, FALSE, 0);
+    manage = gtk_menu_button_new();
+    gtk_button_set_label(GTK_BUTTON(manage), "Manage ▾");
+    gtk_box_pack_start(GTK_BOX(actions), manage, TRUE, TRUE, 0);
+    auto* menu = gtk_menu_new();
+    gtk_menu_button_set_popup(GTK_MENU_BUTTON(manage), menu);
+    const auto add = [&](const char* label, void (*fn)(Chat&)) {
+      auto* item = gtk_menu_item_new_with_label(label);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+      g_object_set_data(G_OBJECT(item), "action", reinterpret_cast<gpointer>(fn));
+      g_signal_connect(item, "activate", G_CALLBACK(+[](GtkWidget* w, gpointer p) {
+        auto& s = *static_cast<Chat*>(p);
+        auto action = reinterpret_cast<void (*)(Chat&)>(g_object_get_data(G_OBJECT(w), "action"));
+        try { action(s); }
+        catch (const std::exception& error) { s.error_dialog(error.what()); }
+      }), this);
+      return item;
+    };
+    add("Rename…", +[](Chat& s) { s.rename_thread(); });
+    pin_item = add("Pin", +[](Chat& s) { s.change_metadata(Metadata::Pin); });
+    archive_item = add("Archive", +[](Chat& s) { s.change_metadata(Metadata::Archive); });
+    add("Export Markdown…", +[](Chat& s) { s.export_thread(true); });
+    add("Export plain text…", +[](Chat& s) { s.export_thread(false); });
+    gtk_widget_show_all(menu);
+    archived = gtk_toggle_button_new_with_label("Archived");
+    gtk_box_pack_start(GTK_BOX(actions), archived, TRUE, TRUE, 0);
+    g_signal_connect(archived, "toggled", G_CALLBACK(+[](GtkToggleButton*, gpointer p) {
+      auto& s = *static_cast<Chat*>(p);
+      if (s.rebuilding) return;
+      gtk_entry_set_text(GTK_ENTRY(s.search_chats), "");
+      s.rebuild(false);
+    }), this);
+  }
   void show_find() {
     gtk_widget_show(find_bar);
     find_text(false, true);
@@ -1196,6 +1366,11 @@ struct Chat {
     }), this);
     g_signal_connect(window, "key-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventKey* e, gpointer p) -> gboolean {
       auto& s = *static_cast<Chat*>(p);
+      if ((e->state & GDK_CONTROL_MASK) && (e->state & GDK_SHIFT_MASK) && gdk_keyval_to_lower(e->keyval) == GDK_KEY_f) {
+        gtk_widget_grab_focus(s.search_chats);
+        gtk_editable_select_region(GTK_EDITABLE(s.search_chats), 0, -1);
+        return TRUE;
+      }
       if ((e->state & GDK_CONTROL_MASK) && e->keyval == GDK_KEY_f) { s.show_find(); return TRUE; }
       if (!gtk_widget_get_visible(s.find_bar)) return FALSE;
       if (e->keyval == GDK_KEY_Escape) {
@@ -1273,7 +1448,11 @@ struct Chat {
     gtk_box_pack_start(GTK_BOX(outer), pane, TRUE, TRUE, 0);
     auto* side = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); gtk_paned_pack1(GTK_PANED(pane), side, FALSE, FALSE);
     button(side, "_New conversation", +[](Chat& s) { s.new_thread(); });
+    build_management(side);
     list = gtk_list_box_new(); accessible(list, "Conversations");
+    auto* empty = gtk_label_new("No conversations");
+    gtk_widget_show(empty);
+    gtk_list_box_set_placeholder(GTK_LIST_BOX(list), empty);
     gtk_box_pack_start(GTK_BOX(side), scroll(list), TRUE, TRUE, 0);
     remove = button(side, "_Delete conversation", +[](Chat& s) { s.delete_thread(); });
     compact_button = button(side, "_Compact now", +[](Chat& s) { s.start(false, true); });
@@ -1285,7 +1464,7 @@ struct Chat {
     build_find(right);
     transcript = gtk_text_view_new(); accessible(transcript, "Conversation transcript");
     display.init(GTK_TEXT_VIEW(transcript));
-    gtk_widget_set_tooltip_text(transcript, "Right-click a reply to copy Markdown, code or a link address.");
+    gtk_widget_set_tooltip_text(transcript, "Right-click a message to branch here or copy a reply, code or link.");
     g_signal_connect(transcript, "button-press-event", G_CALLBACK(+[](GtkWidget* view, GdkEventButton* e, gpointer p) -> gboolean {
       auto& s = *static_cast<Chat*>(p);
       s.popup_offset = e->button == 3 ? transcript_offset(GTK_TEXT_VIEW(view), e) : -1;
@@ -1297,8 +1476,21 @@ struct Chat {
       auto* buffer = gtk_text_view_get_buffer(view);
       GtkTextIter iter;
       gtk_text_buffer_get_iter_at_mark(buffer, &iter, gtk_text_buffer_get_insert(buffer));
-      s.display.populate(GTK_MENU_SHELL(menu), *s.current(),
-          s.popup_offset >= 0 ? s.popup_offset : gtk_text_iter_get_offset(&iter));
+      const int at = s.popup_offset >= 0 ? s.popup_offset : gtk_text_iter_get_offset(&iter);
+      s.display.populate(GTK_MENU_SHELL(menu), *s.current(), at);
+      const auto index = s.display.message_at(at);
+      if (index < s.current()->messages.size() && !s.cancellable) {
+        auto* item = gtk_menu_item_new_with_label("Branch from here");
+        g_object_set_data_full(G_OBJECT(item), "source", g_strdup(s.selected.c_str()), g_free);
+        g_object_set_data(G_OBJECT(item), "index", GSIZE_TO_POINTER(index));
+        g_signal_connect(item, "activate", G_CALLBACK(+[](GtkWidget* w, gpointer data) {
+          auto& chat = *static_cast<Chat*>(data);
+          if (chat.selected == static_cast<const char*>(g_object_get_data(G_OBJECT(w), "source")))
+            chat.branch_here(GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(w), "index")));
+        }), p);
+        gtk_menu_shell_prepend(GTK_MENU_SHELL(menu), item);
+        gtk_widget_show(item);
+      }
       s.popup_offset = -1;
     }), this);
     g_signal_connect(transcript, "event-after", G_CALLBACK(+[](GtkTextView* view, GdkEvent* event, gpointer p) {
@@ -1335,6 +1527,10 @@ struct Chat {
     auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); gtk_box_pack_start(GTK_BOX(right), actions, FALSE, FALSE, 0);
     send = button(actions, "_Send / Retry", +[](Chat& s) { s.start(false); });
     stop = button(actions, "S_top", +[](Chat& s) { if (s.cancellable) g_cancellable_cancel(s.cancellable); });
+    button(actions, "↓ Bottom", +[](Chat& s) {
+      s.follow_transcript = true;
+      s.scroll_transcript_to_end();
+    });
     button(actions, "_Find", +[](Chat& s) { s.show_find(); });
     markdown = gtk_check_button_new_with_label("Markdown");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(markdown), TRUE);

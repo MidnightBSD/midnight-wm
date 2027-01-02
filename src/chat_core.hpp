@@ -37,7 +37,7 @@ struct Settings {
   std::string tls_ca_file;
   bool ignore_tls_errors{};
   bool streaming{true};
-  bool file_search{}, system_information{}, package_queries{}, web_search{};
+  bool man_page{}, file_search{}, system_information{}, package_queries{}, web_search{};
   std::string search_provider{"brave"}, search_url, search_token;
 };
 struct ProviderPreset {
@@ -108,7 +108,10 @@ struct Thread {
   bool can_regenerate() const {
     return messages.size() >= compacted + 2 && messages.size() % 2 == 0;
   }
+  bool pinned{}, archived{}, renamed{};
   void update_title();
+  Thread branch(std::size_t index) const;
+  bool matches(const std::string& query) const;
   void select_version(std::size_t position);
   void prepare_replacement(const std::string& prompt);
   // Per-session state, never written to the transcript.

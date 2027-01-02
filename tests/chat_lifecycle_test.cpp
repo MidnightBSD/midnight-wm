@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <sys/stat.h>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -125,6 +126,14 @@ void check_markdown(Chat& chat) {
   g_object_unref(popup);
   require(checked == 2, "Missing Markdown copy actions");
   require(control(chat.transcript, "sh"), "Missing code language");
+  click(chat, "Copy response");
+  auto* whole = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+  require(whole && std::string(whole) == format_reply(raw).text, "Incomplete copied response");
+  g_free(whole);
+  const auto md = export_transcript(*chat.current(), true);
+  const auto plain = export_transcript(*chat.current(), false);
+  require(md.contains(raw) && plain.contains(format_reply(raw).text) && !plain.contains("literal tool") &&
+      !md.contains("literal tool") && !plain.contains("Copy code"), "Incorrect conversation export");
   chat.show_find();
   gtk_entry_set_text(GTK_ENTRY(chat.find_entry), "ECHO");
   chat.find_text(false, true);
@@ -529,6 +538,51 @@ int main(int argc, char** argv) {
     finish();
     require(chat.current()->messages.back().text == "Follow-up" && control(chat.transcript, "View versions"),
         "Wrong follow-up context or lost history");
+    const auto original = chat.selected;
+    chat.change_metadata(Chat::Metadata::Rename, "Saved plans");
+    chat.change_metadata(Chat::Metadata::Pin);
+    edit(chat, "Original draft");
+    click(chat, "Branch");
+    const auto branch = chat.selected;
+    require(branch != original && chat.current()->messages.size() == 2 && chat.current()->versions.empty() &&
+        chat.current()->approved_destination.empty() && contents(chat.input).empty(), "Branch inherited private state");
+    auto* top = gtk_list_box_get_row_at_index(GTK_LIST_BOX(chat.list), 0);
+    require(original == static_cast<const char*>(g_object_get_data(G_OBJECT(top), "thread")), "Pinned chat not first");
+    chat.change_metadata(Chat::Metadata::Rename, "Second chat");
+    gtk_entry_set_text(GTK_ENTRY(chat.search_chats), "FOLLOW-UP");
+    chat.rebuild(false);
+    require(chat.selected == original && contents(chat.input) == "Original draft", "Search lost a draft");
+    gtk_entry_set_text(GTK_ENTRY(chat.search_chats), "");
+    chat.change_metadata(Chat::Metadata::Archive);
+    require(chat.selected != original, "Archive did not hide the conversation");
+    gtk_entry_set_text(GTK_ENTRY(chat.search_chats), "saved PLANS");
+    chat.rebuild(false);
+    require(chat.selected == original && chat.current()->archived, "Search missed archived conversations");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chat.archived), TRUE);
+    require(chat.selected == original && chat.current()->pinned, "Archive view did not preserve pin");
+    const auto disk = load_threads(chat.history_path);
+    require(disk.at(1).id == original && disk.at(1).archived && disk.at(1).renamed && disk.at(1).pinned,
+        "Conversation metadata did not persist");
+    chat.change_metadata(Chat::Metadata::Archive);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chat.archived), FALSE);
+    require(chat.selected == original && contents(chat.input) == "Original draft", "Restore lost the draft");
+    auto* file = g_file_new_for_path((chat.history_path.parent_path() / "export.md").c_str());
+    chat.write_export(file, true);
+    g_object_unref(file);
+    const auto path = chat.history_path.parent_path() / "export.md";
+    struct stat st{};
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), {}};
+    require(stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && text.contains("Follow-up") &&
+        !text.contains("Edited reply") && !text.contains("Original draft"), "Export content or permissions wrong");
+    auto prior = *chat.current();
+    prior.temporary = true;
+    prior.compacted = 4;
+    prior.summary_start = 2;
+    prior.summary = "Secret later turn";
+    const auto fork = prior.branch(1);
+    require(fork.temporary && fork.compacted == 2 && fork.summary.empty() && fork.messages.size() == 2,
+        "Branch leaked later summary or discarded reset boundary");
     gtk_widget_destroy(chat.window);
     while (g_main_context_iteration(nullptr, FALSE)) {}
     g_object_unref(chat.app);

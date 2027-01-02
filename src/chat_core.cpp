@@ -62,6 +62,12 @@ int number(JsonObject* obj, const char* key, int low, int high) {
   if (v < low || v > high) fail(std::string("Out of range: ") + key);
   return static_cast<int>(v);
 }
+bool optional_flag(JsonObject* o, const char* key) {
+  if (!json_object_has_member(o, key)) return false;
+  auto* n = member(o, key);
+  if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) fail("Invalid boolean setting.");
+  return json_node_get_boolean(n);
+}
 JsonArray* array(JsonNode* n) {
   if (!n || !JSON_NODE_HOLDS_ARRAY(n)) fail("Expected a JSON array");
   return json_node_get_array(n);
@@ -879,12 +885,7 @@ Settings profile_settings(JsonObject* o) {
   auto* auth = member(o, "authenticate");
   if (!JSON_NODE_HOLDS_VALUE(auth) || json_node_get_value_type(auth) != G_TYPE_BOOLEAN) fail("Invalid authentication setting");
   s.authenticate = json_node_get_boolean(auth);
-  const auto flag = [&](const char* key) {
-    if (!json_object_has_member(o, key)) return false;
-    auto* n = member(o, key);
-    if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_BOOLEAN) fail("Invalid tool setting.");
-    return static_cast<bool>(json_node_get_boolean(n));
-  };
+  const auto flag = [&](const char* key) { return optional_flag(o, key); };
   if (json_object_has_member(o, "provider")) s.provider = string(o, "provider");
   else if (s.url == "http://localhost/v1" && s.port == 11434 && !s.authenticate) s.provider = "ollama";
   else if (s.url == "http://localhost/v1" && s.port == 8080 && !s.authenticate) s.provider = "llamacpp";
@@ -896,6 +897,7 @@ Settings profile_settings(JsonObject* o) {
   if (json_object_has_member(o, "tls_ca_file")) s.tls_ca_file = string(o, "tls_ca_file");
   if (json_object_has_member(o, "streaming")) s.streaming = flag("streaming");
   s.ignore_tls_errors = flag("ignore_tls_errors");
+  s.man_page = flag("man_page");
   s.file_search = flag("file_search"); s.system_information = flag("system_information");
   s.package_queries = flag("package_queries"); s.web_search = flag("web_search");
   if (json_object_has_member(o, "search_provider")) s.search_provider = string(o, "search_provider");
@@ -921,6 +923,7 @@ void profile_settings(Builder& b, const Settings& s) {
     }
     b.end_array();
   }
+  b.boolean("man_page", s.man_page);
   b.boolean("file_search", s.file_search); b.boolean("system_information", s.system_information);
   b.boolean("package_queries", s.package_queries); b.boolean("web_search", s.web_search);
   b.text("search_provider", s.search_provider); b.text("search_url", s.search_url); b.text("search_token", s.search_token); b.end();
@@ -1004,8 +1007,42 @@ void save_server_profiles(const std::filesystem::path& path, const ServerProfile
   }
   b.end_array(); b.end(); write(path, b.finish());
 }
+Thread Thread::branch(std::size_t index) const {
+  if (index >= messages.size()) fail("Choose a message to branch from.");
+  Thread copy;
+  auto* uuid = g_uuid_string_random();
+  copy.id = uuid;
+  g_free(uuid);
+  copy.temporary = temporary;
+  copy.title = bounded("Branch — " + title, max_title_bytes);
+  copy.renamed = true;
+  copy.messages.assign(messages.begin(), messages.begin() + index + 1);
+  // Rebuild context from the selected messages only. A summary may contain
+  // later turns. Keep any reset boundary and never inherit send permission.
+  const auto boundary = summary.empty() ? compacted : summary_start;
+  copy.compacted = std::min(boundary, copy.messages.size() / 2 * 2);
+  return copy;
+}
+bool Thread::matches(const std::string& query) const {
+  if (query.empty()) return true;
+  const auto fold = [](const std::string& text) {
+    auto* value = g_utf8_casefold(text.data(), text.size());
+    std::string result(value);
+    g_free(value);
+    return result;
+  };
+  const auto needle = fold(query);
+  const auto contains = [&](const std::string& text) { return fold(text).contains(needle); };
+  if (contains(title)) return true;
+  for (const auto& message : messages) {
+    if (contains(message.text)) return true;
+    for (const auto& tool : message.tools)
+      if (contains(tool.name) || contains(tool.arguments) || contains(tool.result)) return true;
+  }
+  return false;
+}
 void Thread::update_title() {
-  if (messages.empty()) return;
+  if (renamed || messages.empty()) return;
   const auto& prompt = messages.front().text;
   title.assign(prompt, 0, g_utf8_offset_to_pointer(prompt.c_str(),
       std::min<glong>(60, g_utf8_strlen(prompt.c_str(), -1))) - prompt.c_str());
@@ -1085,7 +1122,7 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
   const auto data = read(path);
   if (data.empty()) return {};
   Document doc(data); auto* root = object(doc.root());
-  (void)number(root, "version", 1, 2);
+  (void)number(root, "version", 1, 3);
   auto* rows = array(member(root, "threads"));
   if (json_array_get_length(rows) > 1000) fail("Too many conversations");
   std::vector<Thread> result;
@@ -1095,6 +1132,9 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
     t.id = string(o, "id"); t.title = string(o, "title"); t.summary = string(o, "summary");
     if (!g_uuid_string_is_valid(t.id.c_str()) || t.title.size() > max_title_bytes || t.summary.size() > max_summary_bytes ||
         std::any_of(result.begin(), result.end(), [&](const auto& prev) { return prev.id == t.id; })) fail("Invalid conversation metadata");
+    t.pinned = optional_flag(o, "pinned");
+    t.archived = optional_flag(o, "archived");
+    t.renamed = optional_flag(o, "renamed");
     t.compacted = number(o, "compacted", 0, max_thread_messages);
     // Older summaries have no reset boundary. Include all prior tool traces
     // for confirmation in that case.
@@ -1139,12 +1179,18 @@ void save_threads(const std::filesystem::path& path, const std::vector<Thread>& 
     return !t.temporary && (!t.versions.empty() || std::any_of(t.messages.begin(), t.messages.end(),
         [](const Message& m) { return m.timestamp != 0; }));
   });
-  Builder b; b.begin(); b.integer("version", extended ? 2 : 1); b.key("threads"); b.begin_array();
+  const bool managed = std::any_of(threads.begin(), threads.end(), [](const Thread& t) {
+    return !t.temporary && (t.pinned || t.archived || t.renamed);
+  });
+  Builder b; b.begin(); b.integer("version", managed ? 3 : extended ? 2 : 1); b.key("threads"); b.begin_array();
   // Clamp every bounded field so the file always satisfies load_threads; a
   // producer exceeding its limit must never lock the user out of history.
   for (const auto& t : threads) {
     if (t.temporary) continue;
     b.begin(); b.text("id", t.id); b.text("title", bounded(t.title, max_title_bytes));
+    if (t.pinned) b.boolean("pinned", true);
+    if (t.archived) b.boolean("archived", true);
+    if (t.renamed) b.boolean("renamed", true);
     b.text("summary", bounded(t.summary, max_summary_bytes)); b.integer("compacted", t.compacted);
     if (!t.summary.empty() && t.summary_start) b.integer("summary_start", t.summary_start);
     if (!t.summary_model.empty()) b.text("summary_model", bounded(t.summary_model, 256));
@@ -1231,7 +1277,7 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
       if (std::any_of(final.tools.begin(), final.tools.end(), [&](const auto& previous) { return previous.id == tool.id; })) fail("Model repeated a tool call ID.");
       try {
         if (!enabled(tool.name)) fail("Unknown or disabled tool.");
-        const bool search = tool.name.ends_with("_search");
+        const bool search = tool.name.ends_with("_search") || tool.name == "man_page";
         auto previous = final.tools.end();
         Document arguments(tool.arguments);
         (void)object(arguments.root());
