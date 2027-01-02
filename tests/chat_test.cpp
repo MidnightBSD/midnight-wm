@@ -218,6 +218,11 @@ int main(int argc, char** argv) {
     discovered.overrides["fixture-metadata"] = {3072, 512, 0, 0};
     const auto model_cap = context_limit(discovered, cancel);
     require(model_cap.tokens == 3072 && model_cap.reported == 4096, "Lost model cap or advertised capacity");
+    require(model_cap.capabilities.tools == Capabilities::Yes && model_cap.capabilities.vision == Capabilities::No &&
+        model_cap.capabilities.reasoning == Capabilities::Yes, "Model capabilities lost");
+    auto image_turn = one;
+    image_turn.messages.back().files.push_back({"sample", "data:image/png;base64,eA==", 768, true});
+    rejects([&] { complete(discovered, image_turn, cancel); });
     discovered.model = "fixture-invalid";
     require(context_limit(discovered, cancel).tokens == 16384, "Malformed metadata accepted");
     discovered.model = "fixture-unloaded";
@@ -320,7 +325,9 @@ int main(int argc, char** argv) {
     second.settings.context = 16384; second.settings.system_information = true;
     profiles.daily_limit = 120000;
     second.settings.input_price = 1500000; second.settings.output_price = 3500000;
-    second.settings.overrides["second-model"] = {4096, 256, 0, 750000};
+    second.settings.instructions = "Profile guidance";
+    profiles.prompts["Explain"] = "Explain {{input}}";
+    second.settings.overrides["second-model"] = {4096, 256, 0, 750000, 0, 750, "Specific guidance"};
     profiles.selected = second.id; profiles.servers.push_back(second);
     save_server_profiles(profile_path, profiles);
     const auto reloaded_profiles = load_server_profiles(profile_path);
@@ -328,7 +335,12 @@ int main(int argc, char** argv) {
     require(switched.selected_model().context == 4096 && switched.selected_model().reply == 256 &&
         switched.selected_model().input_price == 0 && switched.selected_model().output_price == 750000,
         "Model override lost");
+    require(switched.selected_model().temperature == 0 && switched.selected_model().top_p == 750 &&
+        switched.selected_model().instructions == "Specific guidance" && switched.instructions == "Profile guidance" &&
+        reloaded_profiles.prompts.at("Explain") == "Explain {{input}}", "Lost model settings or templates");
     switched.model = "other";
+    require(switched.selected_model().temperature == -1 && switched.selected_model().instructions.empty(),
+        "Sampling override leaked across models");
     require(switched.selected_model().context == 16384 && switched.selected_model().input_price == 1500000,
         "Override leaked to another model");
     switched.overrides["bad"] = {2048, 2048, 1, 1};

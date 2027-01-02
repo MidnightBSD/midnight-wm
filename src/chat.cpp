@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Lucas Holt
 // SPDX-License-Identifier: BSD-2-Clause
 #include "chat_core.hpp"
+#include "chat_attachments.hpp"
 #include "chat_transcript.hpp"
 #include "chat_tools.hpp"
 #include "display_text.hpp"
@@ -91,6 +92,8 @@ struct Chat {
   // user scrolling away clears it until the next render.
   GtkAdjustment* transcript_scroll{};
   GtkWidget *search_chats{}, *archived{}, *manage{}, *pin_item{}, *archive_item{};
+  GtkWidget *attach{}, *file_bar{}, *file_list{}, *prompts{};
+  std::map<std::string, std::vector<Attachment>> pending_files;
   GtkWidget *find_bar{}, *find_entry{}, *find_result{};
   bool follow_transcript{}, scrolling_transcript{};
   std::vector<Thread> threads;
@@ -197,6 +200,9 @@ struct Chat {
     gtk_widget_set_sensitive(server, settings_ok && !busy);
     gtk_widget_set_sensitive(add_server, settings_ok && !busy && profiles.servers.size() < max_servers);
     gtk_widget_set_sensitive(remove_server, settings_ok && !busy && profiles.servers.size() > 1);
+    gtk_widget_set_sensitive(attach, !busy && current());
+    gtk_widget_set_sensitive(prompts, !busy && current() && settings_ok);
+    gtk_widget_set_sensitive(file_bar, !busy);
     gtk_widget_set_sensitive(send, history_ok && !busy && current());
     gtk_widget_set_sensitive(stop, busy);
     gtk_widget_set_sensitive(detect, settings_ok && !busy);
@@ -318,6 +324,7 @@ struct Chat {
       else drafts[selected] = std::move(text);
     }
     selected = id;
+    refresh_files();
     const auto draft = drafts.find(id);
     gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(input)),
         draft == drafts.end() ? "" : draft->second.c_str(), -1);
@@ -430,21 +437,29 @@ struct Chat {
     gtk_widget_show_all(area);
     return d;
   }
-  bool approve_send(Thread& t, bool compacting) {
+  bool approve_send(Thread& t, bool compacting, const std::vector<Attachment>* files = nullptr) {
     const auto url = endpoint(settings);
     const auto destination = profiles.selected + "\n" + url + "\n" + settings.model +
         (settings.ignore_tls_errors ? "\ninsecure" : "\nverified");
-    if (t.approved_destination == destination) return true;
+    if (!files && t.approved_destination == destination) return true;
+    std::string notice;
+    if (files) {
+      notice = "\n\nInclude these attachments for this reply, including any tool rounds?";
+      for (const auto& f : *files) notice += "\n• " + f.name + " (~" + std::to_string(f.tokens) + " tokens)";
+      notice += "\nOnly attach files you trust. Answers may quote their contents.";
+    }
     const std::string action = compacting ? "Summarize earlier messages" : "Send this message and active conversation";
     auto* d = permission_dialog("Send conversation?", action + " to " + midnight::sanitize_display_text(chosen(profiles).name) +
-        " (" + midnight::sanitize_display_text(settings.model) + ")?\n" + midnight::sanitize_display_text(url) +
+        " (" + midnight::sanitize_display_text(settings.model) + ")?\n" + midnight::sanitize_display_text(url) + notice +
         "\n\nThis can include earlier replies, summaries and tool results. The server may retain them." +
         (settings.ignore_tls_errors ? "\nWarning: TLS certificate verification is disabled." : "") +
         (url.starts_with("http://") ? "\nWarning: This connection uses unencrypted HTTP." : "") +
-        "\nRemember applies only to this chat and destination until exit.");
-    gtk_dialog_add_buttons(GTK_DIALOG(d), "_Remember and send", GTK_RESPONSE_ACCEPT, "_Send once", GTK_RESPONSE_OK, nullptr);
+        (files ? "" : "\nRemember applies only to this chat and destination until exit."));
+    if (!files) gtk_dialog_add_button(GTK_DIALOG(d), "_Remember and send", GTK_RESPONSE_ACCEPT);
+    gtk_dialog_add_button(GTK_DIALOG(d), "_Send once", GTK_RESPONSE_OK);
     const int response = gtk_dialog_run(GTK_DIALOG(d));
     gtk_widget_destroy(d);
+    if (files) return response == GTK_RESPONSE_OK;
     if (response == GTK_RESPONSE_ACCEPT) t.approved_destination = destination;
     else if (response == GTK_RESPONSE_OK) t.approved_destination.clear();
     return response == GTK_RESPONSE_OK || response == GTK_RESPONSE_ACCEPT;
@@ -506,6 +521,7 @@ struct Chat {
     std::erase_if(threads, [&](const auto& t) { return t.id == selected; });
     if (!temporary && !persist()) { threads = old; return; }
     drafts.erase(selected);
+    pending_files.erase(selected);
     select(threads.empty() ? "" : threads.front().id); rebuild();
   }
   void reset_context() {
@@ -677,7 +693,10 @@ struct Chat {
       const auto text = explicit_retry ? resend : contents(input);
       const bool pending = t->messages.size() % 2 != 0;
       // Explicit Retry leaves any draft in the editor alone.
-      if (text.empty() && !pending) return;
+      if (text.empty() && !pending) {
+        if (pending_files.contains(t->id)) message("Add a question before sending attachments.");
+        return;
+      }
       if (text.size() > max_message_bytes) { message("Message exceeds 256 KiB. Shorten it before sending."); return; }
       if (!has_message_text(text.empty() ? t->messages.back().text : text)) {
         message("Message cannot be blank."); return;
@@ -686,7 +705,9 @@ struct Chat {
         message("Conversation message limit reached. Start a new conversation."); return;
       }
       if (settings.model.empty()) { message("Choose a model or refresh the model list first."); return; }
-      if (!approve_send(*t, false)) return;
+      const auto queued = pending_files.find(t->id);
+      const auto* files = queued == pending_files.end() || (explicit_retry && !pending) ? nullptr : &queued->second;
+      if (!approve_send(*t, false, files) || current() != t) return;
       if (explicit_retry && !pending) {
         // Leave the selected answer and any unsent draft intact until success.
         job->thread = *t;
@@ -707,6 +728,7 @@ struct Chat {
         }
         if (!t->temporary && !persist()) { *t = old; return; }
         job->thread = *t; active = t->id;
+        if (files) job->thread.messages.back().files = *files;
         if (!explicit_retry) gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(input)), "", -1);
         rebuild();
       }
@@ -760,7 +782,7 @@ struct Chat {
                   "Server did not report context capacity.") +
               (info.tokens < 2048 ? " Chat requires at least 2048." :
                   " Chat will use up to " + std::to_string(info.tokens) + " tokens, including up to " +
-                  std::to_string(std::min(job->settings.selected_model().reply, info.tokens / 2)) + " for the reply."));
+                  std::to_string(std::min(job->settings.selected_model().reply, info.tokens / 2)) + " for the reply.") + "\n" + info.capabilities.describe());
         }
         else if (job->listing) {
           gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(self.model));
@@ -770,6 +792,8 @@ struct Chat {
         } else {
           auto it = std::find_if(self.threads.begin(), self.threads.end(), [&](const auto& t) { return t.id == job->thread.id; });
           const bool summarized = it != self.threads.end() && job->thread.compacted > it->compacted;
+          if (!job->compacting && job->replacement.empty() && self.pending_files.erase(job->thread.id))
+            self.refresh_files();
           if (it != self.threads.end()) std::swap(*it, job->thread);
           if ((it != self.threads.end() && it->temporary) || self.persist()) {
             std::string summary = job->compacting ? "Context compacted."
@@ -822,7 +846,7 @@ struct Chat {
       auto& job = *static_cast<Job*>(data);
       try {
         const Progress progress = [&job](std::size_t done, std::size_t total) { job.owner->report_progress(done, total); };
-        if (job.detecting) job.context = context_limit(job.settings, cancel);
+        if (job.detecting) job.context = context_limit(job.settings, cancel, true);
         else if (job.listing) job.models = models(job.settings, cancel);
         else if (job.compacting) job.thread = compact(job.settings, std::move(job.thread), cancel, &job.context, progress, &job.daily);
         else job.thread = complete(job.settings, std::move(job.thread), cancel, &job.context,
@@ -1054,10 +1078,50 @@ struct Chat {
     gtk_spin_button_set_increments(GTK_SPIN_BUTTON(reserve), 128, 1024);
     auto* model_in = spin(fields, 2, "Input USD per million tokens", options.input_price / 1e6, true);
     auto* model_out = spin(fields, 3, "Output USD per million tokens", options.output_price / 1e6, true);
-    auto* note_model = gtk_label_new("Use Capacity in the main window to check the server limit. Chat uses the smaller limit. Clear the override to restore the server defaults.");
+    auto sampling = [&](int row, const char* name, int value, double upper) {
+      auto* toggle = gtk_check_button_new_with_label(name);
+      gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(toggle), value >= 0);
+      auto* field = gtk_spin_button_new_with_range(0, upper, 0.05);
+      gtk_spin_button_set_digits(GTK_SPIN_BUTTON(field), 3);
+      gtk_spin_button_set_value(GTK_SPIN_BUTTON(field), value < 0 ? 1.0 : value / 1000.0);
+      g_object_bind_property(toggle, "active", field, "sensitive", G_BINDING_SYNC_CREATE);
+      gtk_grid_attach(GTK_GRID(fields), toggle, 0, row, 1, 1);
+      gtk_grid_attach(GTK_GRID(fields), field, 1, row, 1, 1);
+      return [toggle, field] {
+        gtk_spin_button_update(GTK_SPIN_BUTTON(field));
+        return gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(toggle)) ?
+            int(std::lround(1000 * gtk_spin_button_get_value(GTK_SPIN_BUTTON(field)))) : -1;
+      };
+    };
+    auto temperature = sampling(4, "Temperature", options.temperature, 2);
+    auto top_p = sampling(5, "Top-p", options.top_p, 1);
+    auto* note_model = gtk_label_new("Leave sampling unchecked for provider defaults. Lower temperature reduces variation. Top-p limits the candidate pool. Capacity checks supported features and context limits.");
     gtk_label_set_line_wrap(GTK_LABEL(note_model), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(note_model), 54);
     gtk_box_pack_start(GTK_BOX(page), note_model, FALSE, FALSE, 0);
+    auto* instructions = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(instructions), 16);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), instructions, gtk_label_new("Instructions"));
+    auto editor = [&](const char* title, const std::string& value) {
+      auto* label = gtk_label_new(title);
+      gtk_label_set_xalign(GTK_LABEL(label), 0);
+      gtk_box_pack_start(GTK_BOX(instructions), label, FALSE, FALSE, 0);
+      auto* view = gtk_text_view_new();
+      accessible(view, title);
+      gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+      gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), value.c_str(), -1);
+      auto* area = scroll(view);
+      gtk_widget_set_size_request(area, 350, 105);
+      gtk_box_pack_start(GTK_BOX(instructions), area, TRUE, TRUE, 0);
+      return view;
+    };
+    auto* server_instructions = editor("Server system instructions", initial.instructions);
+    auto* model_instructions = editor("Model system instructions", options.instructions);
+    g_object_bind_property(custom, "active", model_instructions, "sensitive", G_BINDING_SYNC_CREATE);
+    auto* instruction_hint = gtk_label_new("Enable the override on the Model tab to replace server instructions for this model. Blank model instructions use the server default. Instructions are sent with chat requests, including temporary chats. Do not include secrets.");
+    gtk_label_set_line_wrap(GTK_LABEL(instruction_hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(instruction_hint), 54);
+    gtk_box_pack_start(GTK_BOX(instructions), instruction_hint, FALSE, FALSE, 0);
     gtk_widget_show_all(dialog);
     while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
       try {
@@ -1112,13 +1176,15 @@ struct Chat {
         updated.daily_limit = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(daily));
         next.input_price = static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(in_price)) * 1e6));
         next.output_price = static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(out_price)) * 1e6));
+        next.instructions = contents(server_instructions);
         if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(custom))) {
           for (auto* field : {cap, reserve, model_in, model_out}) gtk_spin_button_update(GTK_SPIN_BUTTON(field));
           next.overrides[next.model] = {
               gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(cap)),
               gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(reserve)),
               static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(model_in)) * 1e6)),
-              static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(model_out)) * 1e6))};
+              static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(model_out)) * 1e6)),
+              temperature(), top_p(), contents(model_instructions)};
         } else next.overrides.erase(next.model);
         if (adding) {
           auto item = new_server_profile(gtk_entry_get_text(GTK_ENTRY(name)));
@@ -1267,6 +1333,235 @@ struct Chat {
       try { fn(self); }
       catch (const std::exception& error) { self.error_dialog(error.what()); }
     }), this); return w;
+  }
+  void prompt_dialog() {
+    if (!current() || cancellable || !settings_ok) return;
+    const auto id = selected;
+    auto* dialog = gtk_dialog_new_with_buttons("Prompt templates", GTK_WINDOW(window), GTK_DIALOG_MODAL,
+        "_Delete", 1, "_Save", 2, "_Cancel", GTK_RESPONSE_CANCEL, "_Insert", GTK_RESPONSE_OK, nullptr);
+    gtk_container_set_border_width(GTK_CONTAINER(dialog), 12);
+    auto* box = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_box_set_spacing(GTK_BOX(box), 8);
+    auto* picker = gtk_combo_box_text_new_with_entry();
+    accessible(picker, "Prompt templates");
+    auto* name = gtk_bin_get_child(GTK_BIN(picker));
+    accessible(name, "Prompt name");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(name), "Select a template or enter a name");
+    gtk_entry_set_max_length(GTK_ENTRY(name), 128);
+    gtk_box_pack_start(GTK_BOX(box), picker, FALSE, FALSE, 0);
+    auto* editor = gtk_text_view_new();
+    accessible(editor, "Prompt text");
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(editor), GTK_WRAP_WORD_CHAR);
+    auto* area = scroll(editor);
+    gtk_widget_set_size_request(area, 450, 190);
+    gtk_box_pack_start(GTK_BOX(box), area, TRUE, TRUE, 0);
+    auto* hint = gtk_label_new("Use {{input}} for your draft, or insert at the cursor. Saved prompts are shared across profiles and stored locally, even in temporary chats.");
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(hint), 52);
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
+    std::map<std::string, std::string> choices{
+        {"Summarize", "Summarize the main points and list any open questions.\n\n{{input}}"},
+        {"Explain code", "Explain this code and give a small example of its use.\n\n{{input}}"},
+        {"Review writing", "Edit this for clarity and concision while preserving the meaning.\n\n{{input}}"}};
+    for (const auto& [key, text] : profiles.prompts) choices[key] = text;
+    for (const auto& pair : choices) gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(picker), pair.first.c_str());
+    struct State { decltype(choices)* entries; GtkTextBuffer* buffer; };
+    State state{&choices, gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor))};
+    g_signal_connect(picker, "changed", G_CALLBACK(+[](GtkComboBox* combo, gpointer data) {
+      auto& state = *static_cast<State*>(data);
+      if (gtk_combo_box_get_active(combo) < 0) return;
+      const auto* key = gtk_entry_get_text(GTK_ENTRY(gtk_bin_get_child(GTK_BIN(combo))));
+      if (auto it = state.entries->find(key); it != state.entries->end())
+        gtk_text_buffer_set_text(state.buffer, it->second.c_str(), -1);
+    }), &state);
+    gtk_widget_show_all(box);
+    for (;;) {
+      const auto response = gtk_dialog_run(GTK_DIALOG(dialog));
+      if (id != selected || (response != 1 && response != 2 && response != GTK_RESPONSE_OK)) break;
+      std::string title = gtk_entry_get_text(GTK_ENTRY(name));
+      auto prompt = contents(editor);
+      if (response == GTK_RESPONSE_OK) {
+        if (!has_message_text(prompt)) { error_dialog("Enter prompt text."); continue; }
+        auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(input));
+        auto pos = prompt.find("{{input}}");
+        const auto draft = contents(input);
+        if (pos != std::string::npos) {
+          prompt.replace(pos, 9, draft);
+          if (prompt.size() > max_message_bytes) { error_dialog("The expanded prompt is too long."); continue; }
+          gtk_text_buffer_set_text(buffer, prompt.c_str(), -1);
+        } else {
+          if (draft.size() + prompt.size() > max_message_bytes) { error_dialog("The expanded prompt is too long."); continue; }
+          gtk_text_buffer_insert_at_cursor(buffer, prompt.c_str(), -1);
+        }
+        break;
+      }
+      auto updated = profiles;
+      if (response == 1) {
+        if (!updated.prompts.erase(title)) { error_dialog("Choose a saved prompt to delete."); continue; }
+        if (!confirm("Delete this saved prompt?")) continue;
+      } else {
+        if (midnight::sanitize_display_text(title) != title) { error_dialog("Choose a single-line prompt name."); continue; }
+        if (updated.prompts.contains(title) && !confirm("Replace this saved prompt?")) continue;
+        updated.prompts[title] = prompt;
+      }
+      try {
+        save_server_profiles(settings_path, updated);
+        profiles.prompts = std::move(updated.prompts);
+        message(response == 1 ? "Prompt deleted." : "Prompt saved.");
+        break;
+      } catch (const std::exception& e) { error_dialog(e.what()); }
+    }
+    gtk_widget_destroy(dialog);
+    if (window) gtk_widget_grab_focus(input);
+  }
+  void refresh_files() {
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(file_list));
+    const auto it = pending_files.find(selected);
+    gtk_widget_set_visible(file_bar, it != pending_files.end());
+    if (it == pending_files.end()) return;
+    std::size_t total = 0, index = 0;
+    for (const auto& f : it->second) total += f.tokens;
+    for (const auto& f : it->second) {
+      const auto label = std::to_string(++index) + "/" + std::to_string(it->second.size()) + "  " +
+          f.name + "  ·  ~" + std::to_string(f.tokens) + " tokens" +
+          (it->second.size() > 1 ? "  ·  ~" + std::to_string(total) + " total" : "");
+      gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(file_list), label.c_str());
+    }
+    gtk_combo_box_set_active(GTK_COMBO_BOX(file_list), it->second.size() - 1);
+  }
+  void file_action(bool remove) {
+    auto it = pending_files.find(selected);
+    auto index = gtk_combo_box_get_active(GTK_COMBO_BOX(file_list));
+    if (cancellable || it == pending_files.end() || index < 0 || std::size_t(index) >= it->second.size()) return;
+    if (remove) {
+      it->second.erase(it->second.begin() + index);
+      if (it->second.empty()) pending_files.erase(it);
+      refresh_files();
+      return;
+    }
+    const auto& f = it->second[index];
+    auto* d = gtk_dialog_new_with_buttons(f.name.c_str(), GTK_WINDOW(window), GTK_DIALOG_MODAL,
+        "_Close", GTK_RESPONSE_CLOSE, nullptr);
+    gtk_container_set_border_width(GTK_CONTAINER(d), 10);
+    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(d))), attachment_preview(f));
+    gtk_widget_show_all(d);
+    gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+  }
+  void queue_files(std::vector<std::string> paths) {
+    if (!current() || cancellable || paths.empty()) return;
+    auto existing = pending_files.find(selected);
+    if (paths.size() + (existing == pending_files.end() ? 0 : existing->second.size()) > max_attachments) {
+      message("Attach at most four files per message."); return;
+    }
+    struct Load {
+      std::vector<std::string> paths;
+      std::vector<Attachment> files;
+      std::string error;
+    };
+    active = selected;
+    cancellable = g_cancellable_new();
+    sensitivity();
+    message("Preparing attachments locally…");
+    deadline = g_timeout_add_seconds(20, +[](gpointer p) -> gboolean {
+      auto& s = *static_cast<Chat*>(p);
+      s.deadline = 0;
+      g_cancellable_cancel(s.cancellable);
+      return G_SOURCE_REMOVE;
+    }, this);
+    g_application_hold(G_APPLICATION(app));
+    auto* task = g_task_new(nullptr, cancellable, +[](GObject*, GAsyncResult* result, gpointer p) {
+      auto& s = *static_cast<Chat*>(p);
+      auto& load = *static_cast<Load*>(g_task_get_task_data(G_TASK(result)));
+      if (s.deadline) { g_source_remove(s.deadline); s.deadline = 0; }
+      if (g_cancellable_is_cancelled(s.cancellable)) load.error = "Attachment cancelled or timed out.";
+      g_clear_object(&s.cancellable);
+      std::size_t total = 0;
+      for (const auto& pair : s.pending_files)
+        for (const auto& f : pair.second) total += f.data.size();
+      for (const auto& f : load.files) total += f.data.size();
+      if (total > 16 * 1024 * 1024) load.error = "Remove attachments to stay within 16 MiB across drafts.";
+      if (s.window && load.error.empty()) {
+        auto& files = s.pending_files[s.active];
+        for (auto& file : load.files) files.push_back(std::move(file));
+        s.refresh_files();
+        s.message("Attachments stay local until approved. Add a question and send. Reattach for later messages.");
+      } else if (s.window) s.message(load.error);
+      s.active.clear();
+      s.sensitivity();
+      g_application_release(G_APPLICATION(s.app));
+    }, this);
+    g_task_set_task_data(task, new Load{std::move(paths), {}, {}}, +[](gpointer p) { delete static_cast<Load*>(p); });
+    g_task_set_return_on_cancel(task, FALSE);
+    g_task_run_in_thread(task, +[](GTask* task, gpointer, gpointer data, GCancellable* cancel) {
+      auto& load = *static_cast<Load*>(data);
+      try {
+        for (const auto& path : load.paths) load.files.push_back(read_attachment(path, cancel));
+      } catch (const std::exception& e) { load.error = e.what(); }
+      g_task_return_boolean(task, TRUE);
+    });
+    g_object_unref(task);
+  }
+  void choose_files() {
+    const auto id = selected;
+    auto* d = gtk_file_chooser_dialog_new("Attach text, source, PDF, PNG or JPEG", GTK_WINDOW(window),
+        GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Attach", GTK_RESPONSE_OK, nullptr);
+    gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(d), TRUE);
+    gtk_file_chooser_set_local_only(GTK_FILE_CHOOSER(d), TRUE);
+    std::vector<std::string> paths;
+    if (gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_OK) {
+      auto* files = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(d));
+      for (auto* item = files; item && paths.size() <= max_attachments; item = item->next)
+        paths.emplace_back(static_cast<char*>(item->data));
+      g_slist_free_full(files, g_free);
+    }
+    gtk_widget_destroy(d);
+    if (id == selected) queue_files(std::move(paths));
+  }
+  void build_attachments(GtkWidget* right) {
+    file_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_box_pack_start(GTK_BOX(right), file_bar, FALSE, FALSE, 0);
+    file_list = gtk_combo_box_text_new();
+    accessible(file_list, "Pending attachments");
+    auto* cells = gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(file_list));
+    if (cells) g_object_set(cells->data, "ellipsize", PANGO_ELLIPSIZE_MIDDLE, "max-width-chars", 36, nullptr);
+    g_list_free(cells);
+    gtk_box_pack_start(GTK_BOX(file_bar), file_list, TRUE, TRUE, 0);
+    button(file_bar, "Preview", +[](Chat& s) { s.file_action(false); });
+    button(file_bar, "Remove", +[](Chat& s) { s.file_action(true); });
+    gtk_widget_show_all(file_bar);
+    gtk_widget_hide(file_bar);
+    gtk_widget_set_no_show_all(file_bar, TRUE);
+    // Intercept URI lists before GtkTextView can paste local paths as text.
+    gtk_drag_dest_add_uri_targets(input);
+    g_signal_connect(input, "drag-drop", G_CALLBACK(+[](GtkWidget* w, GdkDragContext* c, int, int, guint time, gpointer) -> gboolean {
+      auto target = gdk_atom_intern_static_string("text/uri-list");
+      if (!g_list_find(gdk_drag_context_list_targets(c), target)) return FALSE;
+      gtk_drag_get_data(w, c, target, time);
+      return TRUE;
+    }), nullptr);
+    g_signal_connect(input, "drag-data-received", G_CALLBACK(+[](GtkWidget* w, GdkDragContext* c, int, int,
+        GtkSelectionData* data, guint, guint time, gpointer p) {
+      if (gtk_selection_data_get_target(data) != gdk_atom_intern_static_string("text/uri-list")) return;
+      g_signal_stop_emission_by_name(w, "drag-data-received");
+      auto& s = *static_cast<Chat*>(p);
+      std::vector<std::string> paths;
+      bool valid = !s.cancellable && s.current() && gtk_selection_data_get_length(data) > 0 &&
+          gtk_selection_data_get_length(data) <= 32768;
+      auto** uris = valid ? gtk_selection_data_get_uris(data) : nullptr;
+      for (int i = 0; uris && uris[i]; ++i) {
+        char* host = nullptr;
+        auto* path = g_filename_from_uri(uris[i], &host, nullptr);
+        if (!path || (host && *host && g_ascii_strcasecmp(host, "localhost"))) valid = false;
+        if (valid) paths.emplace_back(path);
+        g_free(host); g_free(path);
+      }
+      g_strfreev(uris);
+      valid = valid && !paths.empty() && paths.size() <= max_attachments;
+      gtk_drag_finish(c, valid, FALSE, time);
+      if (valid) s.queue_files(std::move(paths));
+      else s.message("Drop up to four local files while Chat is idle.");
+    }), this);
   }
   void build_management(GtkWidget* side) {
     search_chats = gtk_search_entry_new();
@@ -1436,7 +1731,7 @@ struct Chat {
     gtk_box_pack_start(GTK_BOX(bar), model, TRUE, TRUE, 0);
     refresh = button(bar, "_Refresh models", +[](Chat& s) { s.start(true); });
     detect = button(bar, "Ca_pacity", +[](Chat& s) { s.start(true, false, {}, true); });
-    gtk_widget_set_tooltip_text(detect, "Check the selected model’s context limit without sending a conversation");
+    gtk_widget_set_tooltip_text(detect, "Check context, vision, tool and reasoning support without sending a conversation");
     settings_button = button(bar, "S_ettings", +[](Chat& s) { s.configure(); });
     stats_button = button(bar, "Stats", +[](Chat& s) { s.show_stats(); });
     gtk_widget_set_tooltip_text(stats_button, "Show per-model token usage and throughput for this session");
@@ -1521,12 +1816,16 @@ struct Chat {
       if (gtk_adjustment_get_value(adjustment) < bottom - 1) s.follow_transcript = false;
     }), this);
     input = gtk_text_view_new(); accessible(input, "Message"); gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(input), GTK_WRAP_WORD_CHAR);
+    build_attachments(right);
     auto* input_scroll = scroll(input); gtk_widget_set_size_request(input_scroll, -1, 88);
     gtk_box_pack_start(GTK_BOX(right), input_scroll, FALSE, FALSE, 0);
     gtk_widget_set_tooltip_text(input, "Ctrl+Enter sends. Enter inserts a new line. An empty Send retries an unanswered message.");
     auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); gtk_box_pack_start(GTK_BOX(right), actions, FALSE, FALSE, 0);
     send = button(actions, "_Send / Retry", +[](Chat& s) { s.start(false); });
     stop = button(actions, "S_top", +[](Chat& s) { if (s.cancellable) g_cancellable_cancel(s.cancellable); });
+    attach = button(actions, "Attach…", +[](Chat& s) { s.choose_files(); });
+    gtk_widget_set_tooltip_text(attach, "Attach text, source, PDF, PNG or JPEG. You can also drop files into the editor.");
+    prompts = button(actions, "Prompts…", +[](Chat& s) { s.prompt_dialog(); });
     button(actions, "↓ Bottom", +[](Chat& s) {
       s.follow_transcript = true;
       s.scroll_transcript_to_end();

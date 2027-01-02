@@ -138,6 +138,18 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
         }
       }
       append("\n");
+      if (assistant && !m.reasoning.empty() && thread->messages.size() - i <= reasoning_window) {
+        auto* expander = gtk_expander_new("Model reasoning");
+        auto* pane = gtk_scrolled_window_new(nullptr, nullptr);
+        gtk_widget_set_size_request(pane, 360, 130);
+        auto* text = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(text), FALSE);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(text), GTK_WRAP_WORD_CHAR);
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(text)), m.reasoning.c_str(), -1);
+        gtk_container_add(GTK_CONTAINER(pane), text);
+        gtk_container_add(GTK_CONTAINER(expander), pane);
+        widgets.push_back({pos, expander, true});
+      }
       if (assistant && markdown && i >= first && styles.size() < max_history_spans) {
         auto reply = format_reply(m.text);
         for (auto& span : reply.spans) {
