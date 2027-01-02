@@ -20,6 +20,9 @@ inline constexpr std::size_t max_title_bytes = 256, max_summary_bytes = 32768,
 
 struct ModelSettings {
   int context, reply, input_price, output_price;
+  // Thousandths. Negative values leave sampling to the provider.
+  int temperature{-1}, top_p{-1};
+  std::string instructions{};
 };
 struct Settings {
   std::map<std::string, ModelSettings> overrides;
@@ -27,6 +30,7 @@ struct Settings {
     if (auto it = overrides.find(model); it != overrides.end()) return it->second;
     return {context, reply, input_price, output_price};
   }
+  std::string instructions;
   std::string provider{"ollama"};
   std::string url{"http://localhost/v1"}, model, token;
   int port{11434}, context{8192}, reply{1024};
@@ -72,16 +76,24 @@ struct ServerProfile {
 struct ServerProfiles {
   std::string selected;
   std::vector<ServerProfile> servers;
+  std::map<std::string, std::string> prompts;
   int daily_limit{};
 };
 ServerProfile new_server_profile(const std::string& name);
 ServerProfiles load_server_profiles(const std::filesystem::path& path);
 void save_server_profiles(const std::filesystem::path& path, const ServerProfiles& profiles);
 struct ToolUse { std::string id, name, arguments, result; };
+struct Attachment {
+  std::string name, data; // UTF-8 or a re-encoded image data URL.
+  std::size_t tokens{};
+  bool image{};
+};
 struct Message {
   std::string role, text;
   std::vector<ToolUse> tools{};
   std::int64_t timestamp{}; // UTC seconds, zero for legacy messages.
+  std::string reasoning{}; // Provider-supplied text, displayed only in this session.
+  std::vector<Attachment> files{}; // Pending request only.
 };
 struct Alternative {
   std::string prompt;
@@ -94,7 +106,7 @@ struct Versions {
   std::size_t selected{};
   std::vector<Alternative> others;
 };
-inline constexpr std::size_t max_versions = 32;
+inline constexpr std::size_t max_versions = 32, reasoning_window = 32;
 struct Thread {
   std::string id, title{"New conversation"}, summary;
   std::size_t compacted{};
@@ -134,12 +146,18 @@ struct DailyBudget {
   int limit{}; // Across all profiles. Zero disables enforcement.
   std::uint64_t used() const;
 };
+struct Capabilities {
+  enum Support { Unknown, Yes, No };
+  Support tools{}, vision{}, reasoning{};
+  std::string describe() const;
+};
 struct ContextInfo {
   int tokens{};
   std::string source;
   // Estimated tokens the context occupies after the operation, and how they
   // were counted: the local estimate or the server's tokenizer.
   int used{};
+  Capabilities capabilities{};
   int reported{}; // Server context window before applying local caps, zero if unknown.
   std::string tokenizer{"local estimate"};
   std::uint64_t input_tokens{}, output_tokens{}, summary_tokens{};
@@ -188,7 +206,7 @@ inline void record_model_stats(std::map<std::string, ModelStats>& stats, const s
 // Best-effort, bounded discovery. The configured context remains an upper bound.
 // Answers from a reachable server are cached per server and model for five
 // minutes; forget_context_limits() drops the cache after settings change.
-ContextInfo context_limit(const Settings& settings, GCancellable* cancel);
+ContextInfo context_limit(const Settings& settings, GCancellable* cancel, bool inspect = false);
 void forget_context_limits();
 // Local token estimate without a server: one token per three ASCII letters or
 // digits and one per other byte. Deliberately conservative for non-Latin text.

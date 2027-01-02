@@ -4,6 +4,7 @@
 #define main midnight_chat_application_main
 #include "../src/chat.cpp"
 #undef main
+#include <cairo-pdf.h>
 #include <cstring>
 #include <iostream>
 #include <fstream>
@@ -241,7 +242,7 @@ void answer(int response = GTK_RESPONSE_OK) {
   }, GINT_TO_POINTER(response));
 }
 GtkWidget* control(GtkWidget* widget, const char* name) {
-  if ((GTK_IS_ENTRY(widget) || GTK_IS_BUTTON(widget) || GTK_IS_TEXT_VIEW(widget) || GTK_IS_LABEL(widget)) &&
+  if ((GTK_IS_COMBO_BOX(widget) || GTK_IS_ENTRY(widget) || GTK_IS_BUTTON(widget) || GTK_IS_TEXT_VIEW(widget) || GTK_IS_LABEL(widget)) &&
       !g_strcmp0(atk_object_get_name(gtk_widget_get_accessible(widget)), name))
     return widget;
   if (!GTK_IS_CONTAINER(widget)) return nullptr;
@@ -583,6 +584,97 @@ int main(int argc, char** argv) {
     const auto fork = prior.branch(1);
     require(fork.temporary && fork.compacted == 2 && fork.summary.empty() && fork.messages.size() == 2,
         "Branch leaked later summary or discarded reset boundary");
+    edit(chat, "draft text");
+    for (int action : {0, 1, 2}) {
+      g_idle_add(+[](gpointer data) -> gboolean {
+        const int action = GPOINTER_TO_INT(data);
+        auto* windows = gtk_window_list_toplevels();
+        for (auto* item = windows; item; item = item->next) {
+          auto* w = GTK_WIDGET(item->data);
+          if (!GTK_IS_DIALOG(w) || !gtk_widget_get_visible(w)) continue;
+          auto* picker = control(w, "Prompt templates");
+          if (!picker) continue;
+          if (!action) {
+            gtk_entry_set_text(GTK_ENTRY(gtk_bin_get_child(GTK_BIN(picker))), "A template");
+            gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(control(w, "Prompt text"))),
+                "Wrap {{input}}!", -1);
+          } else gtk_combo_box_set_active(GTK_COMBO_BOX(picker), 0);
+          gtk_dialog_response(GTK_DIALOG(w), action == 0 ? 2 : action == 1 ? GTK_RESPONSE_OK : 1);
+          break;
+        }
+        g_list_free(windows);
+        if (action == 2) answer();
+        return G_SOURCE_REMOVE;
+      }, GINT_TO_POINTER(action));
+      chat.prompt_dialog();
+      require(chat.profiles.prompts.contains("A template") == (action != 2), "Prompt save/delete failed");
+      require(contents(chat.input) == (action ? "Wrap draft text!" : "draft text"), "Prompt insertion failed");
+    }
+    const auto dir = chat.history_path.parent_path();
+    const auto source = dir / "example.cc";
+    const auto image = dir / "small.png";
+    std::ofstream(source) << "// attached source\nint value = 7;\n";
+    auto* pix = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 8, 5);
+    gdk_pixbuf_fill(pix, 0x248a00ff);
+    require(gdk_pixbuf_save(pix, image.c_str(), "png", nullptr, nullptr), "Cannot create image fixture");
+    require(gdk_pixbuf_save(pix, (dir / "test.jpg").c_str(), "jpeg", nullptr, nullptr), "Cannot create JPEG");
+    g_object_unref(pix);
+    require(read_attachment(dir / "test.jpg", nullptr).data.starts_with("data:image/png;base64,"), "JPEG conversion failed");
+    if (!access("/usr/local/bin/pdftotext", X_OK) || !access("/usr/bin/pdftotext", X_OK)) {
+      auto* surface = cairo_pdf_surface_create((dir / "text.pdf").c_str(), 300, 200);
+      auto* cr = cairo_create(surface);
+      cairo_move_to(cr, 30, 50);
+      cairo_show_text(cr, "PDF fixture");
+      cairo_destroy(cr);
+      cairo_surface_destroy(surface);
+      require(read_attachment(dir / "text.pdf", nullptr).data.contains("PDF fixture"), "PDF extraction failed");
+    }
+    std::filesystem::create_symlink(source, dir / "link");
+    std::ofstream(dir / "binary").write("x\0y", 3);
+    for (const auto& bad : {dir, dir / "link", dir / "binary"}) {
+      chat.queue_files({bad.string()});
+      finish();
+      require(chat.pending_files.empty(), "Accepted an unsafe attachment");
+    }
+    chat.queue_files({source.string(), image.string()});
+    finish();
+    require(chat.pending_files.at(original).size() == 2 && gtk_widget_get_visible(chat.file_bar),
+        "Missing attachment preview controls");
+    answer(GTK_RESPONSE_CLOSE);
+    chat.file_action(false);
+    chat.select(branch); chat.render();
+    require(!gtk_widget_get_visible(chat.file_bar), "Attachments leaked to another draft");
+    chat.select(original); chat.render();
+    edit(chat, "Inspect files");
+    chat.settings.instructions = "Profile fallback";
+    chat.settings.overrides["fixture"] = {8192, 512, 0, 0, 250, 800, "Model override"};
+    answer(GTK_RESPONSE_CANCEL);
+    chat.start(false);
+    require(!chat.cancellable && chat.pending_files.contains(original) && contents(chat.input) == "Inspect files",
+        "Remembered permission bypassed attachment consent");
+    answer();
+    chat.start(false);
+    finish();
+    require(chat.pending_files.contains(original) && chat.current()->messages.back().role == "user",
+        "Failed send discarded attachments");
+    answer();
+    click(chat, "Retry");
+    finish();
+    require(chat.current()->messages.back().text == "Received files" && chat.pending_files.empty() &&
+        chat.current()->messages.back().reasoning == "Fixture notes" && !gtk_widget_get_visible(chat.file_bar),
+        "Attached turn or provider reasoning missing");
+    std::ifstream history(chat.history_path);
+    const std::string json{std::istreambuf_iterator<char>(history), {}};
+    require(!json.contains("attached source") && !json.contains("data:image") && !json.contains("Fixture notes"),
+        "Session-only attachment or reasoning saved");
+    edit(chat, "Next turn");
+    chat.start(false);
+    finish();
+    require(chat.current()->messages.back().text == "No files", "Attachments replayed on a later turn");
+    chat.queue_files({source.string()});
+    finish();
+    chat.file_action(true);
+    require(chat.pending_files.empty(), "Remove attachment failed");
     gtk_widget_destroy(chat.window);
     while (g_main_context_iteration(nullptr, FALSE)) {}
     g_object_unref(chat.app);

@@ -74,9 +74,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if getattr(self.server, 'secondary', False):
             self.respond({'data': [{'id': 'second-model'}]})
             return
-        self.respond({'data': [{'id': args.model, 'max_context_length': 16384}, {'id': 'second-model'}]})
+        self.respond({'data': [{'id': args.model, 'max_context_length': 16384,
+                                'supports_vision': True, 'supports_tools': True, 'supports_reasoning': True}, {'id': 'second-model'}]})
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path.endswith('/api/show'):
+            assert data == {'model': args.model}
+            self.respond({'capabilities': ['tools', 'vision', 'thinking']})
+            return
         if self.path.endswith('/tokenize'):
             self.audit()
             self.send_response(404)
@@ -285,7 +290,17 @@ try:
     key('Tab'); key('ctrl+a'); type_text('512')
     key('Tab'); key('ctrl+a'); type_text('1.5')
     key('Tab'); key('ctrl+a'); type_text('3')
+    if server:
+        key('Tab'); key('space'); key('Tab'); key('ctrl+a'); type_text('0.25')
+        key('Tab'); key('space'); key('Tab'); key('ctrl+a'); type_text('0.8')
     run('import', '-window', dialog, str(root / 'model.png'))
+    if server:
+        run('xdotool', 'mousemove', '--window', dialog, '385', '20', 'click', '1')
+        run('xdotool', 'mousemove', '--window', dialog, '100', '110', 'click', '1')
+        type_text('Profile hint')
+        run('xdotool', 'mousemove', '--window', dialog, '100', '335', 'click', '1')
+        type_text('Model hint')
+        run('import', '-window', dialog, str(root / 'instructions.png'))
     key('alt+s')
     until(lambda: not visible('Chat Settings'), 'settings did not save')
     saved_profiles = json.loads(settings.read_text())
@@ -295,8 +310,11 @@ try:
     assert saved['request_timeout'] == 1200
     assert saved_profiles['daily_limit'] == 200000
     assert saved['input_price'] == 2250000 and saved['output_price'] == 5000000
-    assert saved['model_overrides'] == [dict(model=args.model, context=6144, reply=512,
-                                              input_price=1500000, output_price=3000000)]
+    override = dict(model=args.model, context=6144, reply=512, input_price=1500000, output_price=3000000)
+    if server:
+        assert saved['instructions'] == 'Profile hint'
+        override.update(temperature_milli=250, top_p_milli=800, instructions='Model hint')
+    assert saved['model_overrides'] == [override]
     assert saved['tool_rounds'] == 12 and saved['tool_calls'] == 24
     if args.tools:
         assert saved['system_information'] is True

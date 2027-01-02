@@ -55,7 +55,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         data = json.dumps({'data': [{'id': 'fixture'}, {'id': 'second'},
             {'id': 'fixture-running', 'context_length': 32768},
-            {'id': 'fixture-metadata', 'contextWindow': 4096},
+            {'id': 'fixture-metadata', 'contextWindow': 4096, 'supports_vision': False,
+             'capabilities': ['tools', 'thinking']},
             {'id': 'fixture-invalid', 'context_length': -2},
             {'id': 'fixture-small', 'context_window': 2048}]}).encode()
         if '/malformed/' in self.path:

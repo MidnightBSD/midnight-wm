@@ -72,6 +72,29 @@ New messages display their date and time in the local time zone.
 Messages without a recorded timestamp stay undated.
 .Pp
 Whitespace alone does not send a message or replace an unanswered message.
+Use Prompts to insert a built-in or saved template at the cursor.
+If the template contains {{input}}, its first occurrence expands to the
+current draft and the result replaces the draft.
+Saving a prompt stores it in settings across profiles, even in temporary chats.
+.Pp
+Use Attach or drop local files onto the editor, preview them and add a question.
+Chat accepts up to four regular files of at most 8 MiB each.
+Prepared attachments across all drafts may occupy up to 16 MiB.
+UTF-8 text, source code and text extracted from PDFs are limited to 128 KiB
+per file.
+PDFs require
+.Pa pdftotext .
+PNG and JPEG images are scaled to fit within 1024 by 1024 pixels and
+re-encoded as PNG for vision models.
+Image token estimates vary by provider.
+.Pp
+Chat asks for approval on every send with attachments, including retries.
+Attachments remain in memory after a failed request.
+After a successful reply and its tool rounds, attach the files again to
+include them in another request.
+Saved history and exports omit the files themselves.
+The provider can retain files and the reply may quote them.
+.Pp
 Replies stream into the transcript with Markdown formatting enabled.
 Clear the Markdown checkbox beside Stop to view the original text.
 The setting lasts for the session.
@@ -142,6 +165,19 @@ The full conversation remains visible locally.
 Summaries can lose details.
 Reset context excludes earlier turns from future requests without deleting
 them from the transcript.
+Model overrides can specify temperature (0 to 2) and top-p (0 to 1).
+Leave each unchecked to use the provider default.
+In Instructions, set a server default or override it for the selected model.
+Each field accepts up to 8 KiB.
+Sampling and custom instructions apply to replies and tool rounds only.
+.Pp
+Capacity reports tool, vision and reasoning support when provided by model
+metadata, including /api/show for Ollama profiles.
+Unknown support permits an attempt.
+Explicit lack of support disables tools or blocks image requests.
+Expand Model reasoning to read separate provider notes for recent replies.
+Chat omits these notes from history files, exports and subsequent requests.
+.Pp
 Capacity checks the selected model without sending conversation content.
 It displays the reported window, when available, and the effective limit.
 The configured context size is a fallback and an upper bound.

@@ -110,6 +110,26 @@ timestamp stay undated. **Find** (**Ctrl+F**) searches the displayed conversatio
 including tool output. Use Enter or F3 for the next match, Shift+Enter or
 Shift+F3 for the previous match, and Escape to return to the editor.
 
+**Prompts…** opens built-in and saved templates. Insert adds text at the
+cursor, or replaces the first `{{input}}` in the template with your draft.
+Review the result before sending. Saved prompts are shared across profiles
+and persist in settings even when saved from a temporary chat.
+
+**Attach…** or drop local files onto the message editor. Add a question,
+check the preview and estimated tokens, and remove unwanted files. Chat
+accepts up to four regular files per message, each up to 8 MiB, with a
+16 MiB total for prepared attachments across drafts. UTF-8 text and source
+files are limited to 128 KiB each. PDF support requires `pdftotext` and
+uses extracted text only, with the same limit. Chat scales PNG and JPEG
+images to fit within 1024 × 1024 pixels and sends re-encoded PNGs to
+vision models. Image token counts are approximate and provider-dependent.
+
+Each send with files requires approval, including retries. Files stay
+queued in memory on failure. Chat includes them in the approved request
+and its tool rounds, then discards them on success. Reattach files for
+later turns. Chat omits the attachments themselves from saved history and
+exports. Providers may retain them, and answers may quote their contents.
+
 **Markdown** formats assistant replies by default. Turn it off beside Stop
 to view the original text for this session. **Copy code** above a formatted
 code block copies its contents without the Markdown fences. Language labels
@@ -149,9 +169,21 @@ set the context, reply allowance, and input and output prices. Clear the
 override to restore the server defaults. Each profile stores up to 256
 overrides keyed by the exact model name.
 
+**Settings → Model** also lets you enable temperature (0–2) and top-p
+(0–1) independently. Unchecked controls leave sampling to the provider.
+In **Settings → Instructions**, set a server default or enter a replacement
+for the selected model with its override enabled. Each accepts up to 8 KiB.
+These settings apply to replies and their tool rounds, excluding summaries.
+
 **Capacity** checks the selected model’s context window without sending chat
 text. Chat uses the smaller of the configured cap and the reported context
 window, falling back to the configured cap when no limit is available.
+It also reports tool, vision and reasoning support from server metadata.
+Unknown means the server supplied no clear answer. Chat skips tools or
+rejects images when the model explicitly reports no support. Expand
+**Model reasoning** to read separate notes returned by a provider in
+`reasoning_content` or `reasoning`. These notes stay in memory and are
+omitted from subsequent requests, saved history and exports.
 
 **Stats** includes manual and automatic summary calls and all tool rounds. Resetting
 session statistics leaves the daily counter intact. Chat uses server token

@@ -30,6 +30,29 @@ class StreamHandler(http.server.BaseHTTPRequestHandler):
         assert body['stream']
         prompts = [m['content'] for m in body['messages'] if m['role'] != 'system']
         requests.append(prompts)
+        if len(requests) >= 8:
+            assert body['temperature'] == .25 and body['top_p'] == .8
+            assert 'Model override' in body['messages'][0]['content'] and 'Profile fallback' not in str(body)
+            assert 'Fixture notes' not in str(body)
+            if len(requests) <= 9:
+                text, picture = prompts[-1]
+                assert 'attached source' in text['text'] and 'example.cc' in text['text']
+                assert picture['image_url']['url'].startswith('data:image/png;base64,iVBOR')
+                if len(requests) == 8:
+                    self.send_error(500)
+                    return
+                chunks = [{'reasoning_content': 'Fixture '}, {'reasoning_content': 'notes'}, {'content': 'Received files'}]
+            else:
+                assert 'attached source' not in str(body) and 'data:image' not in str(body)
+                chunks = [{'content': 'No files'}]
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for delta in chunks:
+                data = json.dumps({'choices': [{'delta': delta}]})
+                self.wfile.write(f'data: {data}\n\n'.encode())
+            self.wfile.write(b'data: [DONE]\n\n')
+            return
         if len(requests) in (3, 5):
             self.send_error(500)
             return
@@ -92,6 +115,7 @@ with tempfile.TemporaryDirectory(prefix="midnight-chat-lifecycle-") as temporary
             try:
                 if process.wait(timeout=50):
                     raise RuntimeError("Chat lifecycle checks failed")
+                assert len(requests) == 10
                 # Check even the requests intentionally answered with HTTP 500.
                 assert requests[:5] == [["Streaming check"]] * 4 + [["Edited question"]], requests
             finally:
