@@ -54,9 +54,17 @@ void check_markdown(Chat& chat) {
   };
   require(styled("計画", "h1") && styled("Bold", "strong") && styled("italic", "emphasis") &&
       styled("obsolete", "strike") && styled("inline", "inline-code") && styled("echo", "code") &&
+      styled("echo", "syntax-keyword") && styled("<b>**literal", "syntax-string") &&
       styled("Item", "table") && styled("**literal tool**", "tool"), "Missing GTK text tags");
   require(chat.display.link(offset("Docs")) == "https://example.org/help" &&
       chat.display.link(offset("Unsafe")).empty(), "Invalid link action");
+  const auto syntax = format_reply("~~~python\n# comment\nif x == 42:\n    print('海')\n~~~");
+  for (const std::string_view style : {"syntax-keyword", "syntax-comment", "syntax-number", "syntax-string"})
+    require(std::any_of(syntax.spans.begin(), syntax.spans.end(), [&](const auto& span) {
+      return span.style == style;
+    }), "Missing syntax token");
+  const auto unknown = format_reply("~~~unknown\nif x == 42\n~~~");
+  require(unknown.spans.size() == 1 && unknown.text == "if x == 42", "Unexpected highlighting for unknown language");
   const auto strike = format_reply(R"(海 \~\~literal\~\~ &amp; ~~active~~ \\~~even~~ \~~single\~~)");
   require(strike.text == R"(海 ~~literal~~ & active \even ~~single~~)" && strike.spans.size() == 2,
       "Escaped tildes confused with active delimiters");
@@ -117,6 +125,23 @@ void check_markdown(Chat& chat) {
   g_object_unref(popup);
   require(checked == 2, "Missing Markdown copy actions");
   require(control(chat.transcript, "sh"), "Missing code language");
+  chat.show_find();
+  gtk_entry_set_text(GTK_ENTRY(chat.find_entry), "ECHO");
+  chat.find_text(false, true);
+  GtkTextIter a, b;
+  require(gtk_text_buffer_get_selection_bounds(buffer, &a, &b) && gtk_text_iter_get_offset(&a) == offset("echo"),
+      "Case-insensitive find missed code");
+  const auto first_match = gtk_text_iter_get_offset(&a);
+  chat.find_text(false);
+  require(gtk_text_buffer_get_selection_bounds(buffer, &a, &b) && gtk_text_iter_get_offset(&a) > first_match,
+      "Next match not selected");
+  chat.find_text(true);
+  require(gtk_text_buffer_get_selection_bounds(buffer, &a, &b) && gtk_text_iter_get_offset(&a) == first_match,
+      "Previous match not selected");
+  gtk_entry_set_text(GTK_ENTRY(chat.find_entry), "missing string");
+  chat.find_text(false, true);
+  require(!gtk_text_buffer_get_has_selection(buffer), "Kept stale search selection");
+  gtk_widget_hide(chat.find_bar);
   click(chat, "Copy code");
   auto* copied = gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
   require(copied && std::string(copied) == "  echo '<b>**literal**</b>'  \n\techo 海" &&
@@ -162,6 +187,17 @@ void check_markdown(Chat& chat) {
   require(chat.display.link(old_link).empty() && chat.display.link(history_link) == "HTTP://example.org/keep",
       "Cancelling preview retained stale actions or lost history actions");
 
+  messages = {{"user", "First"}, {"assistant", "Old"}};
+  auto* thread = chat.current();
+  thread->prepare_replacement("Revised");
+  messages.push_back({"assistant", "New"});
+  for (int i = 0; i < 65; ++i) {
+    messages.push_back({"user", "More"});
+    messages.push_back({"assistant", "More"});
+  }
+  chat.render();
+  require(chat.display.version_at(offset("View versions")) == 1, "Older alternatives inaccessible");
+  thread->versions.clear();
   messages.clear();
   std::string dense;
   for (int i = 0; i < 1700; ++i) dense += "**x** ";
@@ -448,7 +484,7 @@ int main(int argc, char** argv) {
     wait_for(preview_visible);
     std::ofstream(argv[2]).put('1');
     wait_for([&] { return !chat.cancellable; });
-    require(contents(chat.transcript).ends_with("Assistant\nPartial reply completed\n\n") &&
+    require(contents(chat.transcript).ends_with("\nPartial reply completed\n\n") &&
         load_threads(chat.history_path).front().messages.back().text == "**Partial reply** completed" &&
         chat.model_stats.at("fixture").first_token_samples == 1, "Stream completion or timing failed");
     auto finish = [&] { wait_for([&] { return !chat.cancellable; }); };
@@ -483,9 +519,12 @@ int main(int argc, char** argv) {
     click(chat, "Retry edit…");
     finish();
     auto reloaded = load_threads(chat.history_path).front();
+    require(reloaded.title == "Edited question" && reloaded.messages.front().timestamp > 0 &&
+        reloaded.messages.back().timestamp > 0, "Title or timestamps missing");
     require(reloaded.messages.front().text == "Edited question" && reloaded.messages.back().text == "Edited reply" &&
         reloaded.versions.at(1).selected == 2 && contents(chat.input) == "Keep this draft", "Edit or draft lost");
     click(chat, "Previous version");
+    require(chat.current()->title == "Streaming check", "Wrong title after switching versions");
     chat.start(false);
     finish();
     require(chat.current()->messages.back().text == "Follow-up" && control(chat.transcript, "View versions"),

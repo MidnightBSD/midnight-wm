@@ -8,7 +8,7 @@
 namespace midnight::chat {
 class Transcript {
   struct ReplyRange { int begin, end; std::size_t index; };
-  std::vector<ReplyRange> replies;
+  std::vector<ReplyRange> replies, history_links;
   std::vector<TextSpan> actions;
   GtkTextView* view{};
   GtkTextBuffer* buffer{};
@@ -23,6 +23,7 @@ public:
   void render(const Thread* thread, bool formatted, const Controls& controls = {});
   void clear_preview();
   void update_preview(const std::string& source, std::string_view delta);
+  std::size_t version_at(int offset) const;
   std::string link(int offset) const;
   void populate(GtkMenuShell* menu, const Thread& thread, int offset) const;
 };

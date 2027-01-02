@@ -8,7 +8,6 @@ namespace {
 constexpr std::size_t max_history_spans = 8192;
 GtkWidget* code_header(const std::string& language, std::string_view code) {
   auto* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_widget_set_margin_start(row, 12);
   auto* label = gtk_label_new(language.c_str());
   gtk_style_context_add_class(gtk_widget_get_style_context(label), GTK_STYLE_CLASS_DIM_LABEL);
   gtk_box_pack_start(GTK_BOX(row), label, FALSE, FALSE, 0);
@@ -48,6 +47,7 @@ void copy_item(GtkMenuShell* menu, const char* label, const std::string& text) {
 void Transcript::init(GtkTextView* view) {
   this->view = view;
   buffer = gtk_text_view_get_buffer(view);
+  gtk_text_buffer_create_tag(buffer, "timestamp", "scale", 0.87, nullptr);
   gtk_text_buffer_create_tag(buffer, "strong", "weight", PANGO_WEIGHT_BOLD, nullptr);
   gtk_text_buffer_create_tag(buffer, "emphasis", "style", PANGO_STYLE_ITALIC, nullptr);
   gtk_text_buffer_create_tag(buffer, "strike", "strikethrough", TRUE, nullptr);
@@ -60,6 +60,15 @@ void Transcript::init(GtkTextView* view) {
   gtk_text_buffer_create_tag(buffer, "inline-code", "family", "monospace", "background-rgba", &shade, nullptr);
   gtk_text_buffer_create_tag(buffer, "code", "family", "monospace", "left-margin", 24,
       "paragraph-background-rgba", &shade, "pixels-above-lines", 2, "pixels-below-lines", 2, nullptr);
+  GdkRGBA foreground{};
+  gtk_style_context_get_color(gtk_widget_get_style_context(GTK_WIDGET(view)), GTK_STATE_FLAG_NORMAL, &foreground);
+  const bool dark = foreground.red + foreground.green + foreground.blue > 1.5;
+  gtk_text_buffer_create_tag(buffer, "syntax-keyword", "foreground", dark ? "#c5abff" : "#60359c",
+      "weight", PANGO_WEIGHT_BOLD, nullptr);
+  gtk_text_buffer_create_tag(buffer, "syntax-string", "foreground", dark ? "#91ddb6" : "#146043", nullptr);
+  gtk_text_buffer_create_tag(buffer, "syntax-number", "foreground", dark ? "#ffbf8f" : "#913c09", nullptr);
+  gtk_text_buffer_create_tag(buffer, "syntax-comment", "foreground", dark ? "#acbfd2" : "#495a69",
+      "style", PANGO_STYLE_ITALIC, nullptr);
   gtk_text_buffer_create_tag(buffer, "table", "family", "monospace", nullptr);
   gtk_text_buffer_create_tag(buffer, "tool", "family", "monospace", "scale", 0.92,
       "paragraph-background-rgba", &shade, nullptr);
@@ -83,6 +92,7 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
   std::size_t headers = 0;
   markdown = formatted;
   replies.clear();
+  history_links.clear();
   actions.clear();
   std::string text;
   std::vector<TextSpan> styles;
@@ -115,8 +125,19 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
       }
       const bool assistant = m.role == "assistant";
       const int begin = pos;
-      append(assistant ? "Assistant\n" : "You\n");
-      if (i >= first && styles.size() < max_history_spans) styles.push_back({begin, pos - 1, "strong"});
+      append(assistant ? "Assistant" : "You");
+      if (i >= first && styles.size() < max_history_spans) styles.push_back({begin, pos, "strong"});
+      if (m.timestamp) {
+        if (auto* time = g_date_time_new_from_unix_local(m.timestamp)) {
+          auto* stamp = g_date_time_format(time, "  %Y-%m-%d %H:%M");
+          const int start = pos;
+          append(stamp);
+          if (i >= first && styles.size() < max_history_spans) styles.push_back({start, pos, "timestamp"});
+          g_free(stamp);
+          g_date_time_unref(time);
+        }
+      }
+      append("\n");
       if (assistant && markdown && i >= first && styles.size() < max_history_spans) {
         auto reply = format_reply(m.text);
         for (auto& span : reply.spans) {
@@ -136,6 +157,14 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
       if (assistant) replies.push_back({begin, pos, i});
       if (controls && thread->messages.size() - i <= 128) {
         if (auto* row = controls(i)) widgets.push_back({pos + 1, row, false});
+      }
+      // Keep older alternatives accessible without thousands of GTK widgets.
+      if (controls && thread->messages.size() - i > 128 && thread->versions.contains(i)) {
+        append("\n");
+        const int start = pos;
+        append("[View versions]");
+        history_links.push_back({start, pos, i});
+        if (styles.size() < max_history_spans / 4) styles.push_back({start, pos, "link"});
       }
       append("\n\n");
     }
@@ -166,6 +195,7 @@ void Transcript::render(const Thread* thread, bool formatted, const Controls& co
     begin += std::upper_bound(inserted.begin(), inserted.end(), begin) - inserted.begin();
     end += std::lower_bound(inserted.begin(), inserted.end(), end) - inserted.begin();
   };
+  for (auto& link : history_links) adjust(link.begin, link.end);
   for (auto& reply : replies) adjust(reply.begin, reply.end);
   for (auto& span : styles) {
     adjust(span.begin, span.end);
@@ -219,6 +249,12 @@ void Transcript::update_preview(const std::string& source, std::string_view delt
   }
   gtk_text_buffer_insert(buffer, &end, reply.text.data(), reply.text.size());
   for (auto& span : reply.spans) apply(std::move(span), preview_start + label.size());
+}
+
+std::size_t Transcript::version_at(int offset) const {
+  for (const auto& link : history_links)
+    if (link.begin <= offset && offset < link.end) return link.index;
+  return 0; // Assistant indices are always odd.
 }
 
 std::string Transcript::link(int offset) const {

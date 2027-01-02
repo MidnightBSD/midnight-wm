@@ -84,10 +84,19 @@ the current question and answer until the new reply succeeds. Use the arrows
 to choose which version goes into follow-up requests. Each turn can have up
 to 32 versions, including its tool results. **View versions** opens a read-only
 history for earlier turns. Retries use the usual permissions and budgets.
+History containing versions or timestamps uses format 2. Chat still reads
+format 1. Older builds reject format 2 to prevent loss of saved versions.
+
+New messages show their date and time in local time. Older messages without a
+timestamp stay undated. **Find** (**Ctrl+F**) searches the displayed conversation
+including tool output. Use Enter or F3 for the next match, Shift+Enter or
+Shift+F3 for the previous match, and Escape to return to the editor.
 
 **Markdown** formats assistant replies by default. Turn it off beside Stop
 to view the original text for this session. **Copy code** above a formatted
-code block copies its contents without the Markdown fences. Right-click a completed reply to
+code block copies its contents without the Markdown fences. Language labels
+such as sh, python, c, cpp, javascript, json and sql enable basic highlighting
+of keywords, strings, numbers and comments. Right-click a completed reply to
 **Copy Markdown** or right-click formatted code to **Copy code**. User input
 and tool output stay literal. History and model requests keep the original
 Markdown. Chat supports CommonMark, simple strikethrough and rectangular
@@ -116,8 +125,17 @@ chats count toward usage.
 **Settings → Usage** sets one daily token budget for all server profiles.
 Zero means unlimited. The counter resets at local midnight and survives restarts.
 Enter the profile's input and output prices in USD per million tokens to enable
-cost estimates. Use separate profiles for differently priced models. **Stats**
-includes manual and automatic summary calls and all tool rounds. Resetting
+cost estimates. To change prices or token limits for just one model, select
+it in the main window and open **Settings → Model**. Enable the override and
+set the context, reply allowance, and input and output prices. Clear the
+override to restore the server defaults. Each profile stores up to 256
+overrides keyed by the exact model name.
+
+**Capacity** checks the selected model’s context window without sending chat
+text. Chat uses the smaller of the configured cap and the reported context
+window, falling back to the configured cap when no limit is available.
+
+**Stats** includes manual and automatic summary calls and all tool rounds. Resetting
 session statistics leaves the daily counter intact. Chat uses server token
 counts when available and estimates missing counts, including text received
 before an interruption. Stats also shows the average time from starting the

@@ -58,7 +58,7 @@ struct Job {
   Chat* owner{};
   Settings settings;
   Thread thread;
-  bool listing{}, compacting{};
+  bool listing{}, compacting{}, detecting{};
   DailyBudget daily;
   ContextInfo context;
   std::vector<std::string> models;
@@ -75,7 +75,7 @@ struct Job {
 };
 struct Chat {
   GtkApplication* app{};
-  GtkWidget *window{}, *list{}, *transcript{}, *input{}, *status{}, *send{}, *stop{}, *model{}, *refresh{}, *settings_button{}, *stats_button{}, *remove{}, *reset{}, *compact_button{};
+  GtkWidget *window{}, *list{}, *transcript{}, *input{}, *status{}, *send{}, *stop{}, *model{}, *refresh{}, *detect{}, *settings_button{}, *stats_button{}, *remove{}, *reset{}, *compact_button{};
   GtkWidget *stats_window{}, *stats_summary{};
   GtkListStore* stats_store{};
   std::map<std::string, ModelStats> model_stats;
@@ -90,6 +90,7 @@ struct Chat {
   // the newest message while GtkTextView lays the replaced buffer out; the
   // user scrolling away clears it until the next render.
   GtkAdjustment* transcript_scroll{};
+  GtkWidget *find_bar{}, *find_entry{}, *find_result{};
   bool follow_transcript{}, scrolling_transcript{};
   std::vector<Thread> threads;
   std::string selected, active, preview;
@@ -197,6 +198,7 @@ struct Chat {
     gtk_widget_set_sensitive(remove_server, settings_ok && !busy && profiles.servers.size() > 1);
     gtk_widget_set_sensitive(send, history_ok && !busy && current());
     gtk_widget_set_sensitive(stop, busy);
+    gtk_widget_set_sensitive(detect, settings_ok && !busy);
     gtk_widget_set_sensitive(refresh, settings_ok && !busy);
     gtk_widget_set_sensitive(settings_button, settings_ok && !busy);
     gtk_widget_set_sensitive(model, settings_ok && !busy);
@@ -282,6 +284,10 @@ struct Chat {
     gtk_widget_show_all(list); rebuilding = false; render();
   }
   void select(const std::string& id) {
+    if (id != selected && find_bar) {
+      gtk_widget_hide(find_bar);
+      gtk_entry_set_text(GTK_ENTRY(find_entry), "");
+    }
     if (current()) {
       auto text = contents(input);
       if (text.empty()) drafts.erase(selected);
@@ -406,7 +412,7 @@ struct Chat {
     const auto old = *t;
     t->select_version(position);
     if (!t->temporary && !persist()) { *t = old; return; }
-    render();
+    rebuild();
     message("Selected version will be used in follow-up messages.");
   }
   void edit_question() {
@@ -527,15 +533,17 @@ struct Chat {
     }
     return row;
   }
-  void start(bool listing, bool compacting = false, std::string resend = {}) {
+  void start(bool listing, bool compacting = false, std::string resend = {}, bool detecting = false) {
     if (cancellable || !settings_ok || (!listing && !history_ok)) return;
     try {
       auto next = edited_profiles(); save_server_profiles(settings_path, next);
       profiles = std::move(next); settings = chosen(profiles).settings;
     }
     catch (const std::exception& e) { message(e.what()); return; }
+    if (detecting && settings.model.empty()) { message("Choose a model to check its context capacity."); return; }
     if (listing) forget_context_limits();
     auto job = std::make_unique<Job>(); job->owner = this; job->settings = settings; job->listing = listing; job->compacting = compacting;
+    job->detecting = detecting;
     job->daily = budget();
     if (compacting) {
       auto* t = current(); if (!t || t->messages.size() < t->compacted + 4) return;
@@ -568,13 +576,12 @@ struct Chat {
         t->retry_prompt.clear();
         // Retry keeps the last unanswered turn; editing replaces it without adding duplicate user turns.
         if (!text.empty()) {
-          if (pending) t->messages.back().text = text;
-          else t->messages.push_back({"user", text});
-          if (t->messages.size() == 1) {
-            auto* title = g_utf8_substring(text.c_str(), 0, std::min<glong>(60, g_utf8_strlen(text.c_str(), -1)));
-            t->title = title; g_free(title);
-            std::replace(t->title.begin(), t->title.end(), '\n', ' ');
+          if (!pending || t->messages.back().text != text) {
+            Message question{"user", text, {}, g_get_real_time() / G_USEC_PER_SEC};
+            if (pending) t->messages.back() = std::move(question);
+            else t->messages.push_back(std::move(question));
           }
+          if (t->messages.size() == 1) t->update_title();
         }
         if (!t->temporary && !persist()) { *t = old; return; }
         job->thread = *t; active = t->id;
@@ -595,7 +602,7 @@ struct Chat {
       auto& s = *static_cast<Chat*>(p); s.deadline = 0; s.timed_out = true;
       g_cancellable_cancel(s.cancellable); return G_SOURCE_REMOVE;
     }, this);
-    message(compacting ? "Compacting older context… The full transcript will be retained." : listing ? "Loading models…" : (tools_enabled(settings) ? "Waiting for the model… Enabled tools may run; results will appear in the transcript." : "Waiting for the model… Older context will be summarized if needed."));
+    message(detecting ? "Checking model context capacity…" : compacting ? "Compacting older context… The full transcript will be retained." : listing ? "Loading models…" : (tools_enabled(settings) ? "Waiting for the model… Enabled tools may run; results will appear in the transcript." : "Waiting for the model… Older context will be summarized if needed."));
     // Hold the application until completion, even if its last window closes.
     g_application_hold(G_APPLICATION(app));
     auto* task = g_task_new(nullptr, cancellable, +[](GObject*, GAsyncResult* result, gpointer data) {
@@ -624,6 +631,15 @@ struct Chat {
           self.message(self.timed_out ? "Request timed out. Previous answer kept." : "Stopped. Previous answer kept.");
         else if (cancelled) self.message(self.timed_out ? "Request timed out after " + std::to_string(job->settings.request_timeout) + " seconds. Increase the request timeout in Settings or retry." : job->compacting ? "Compaction stopped. Earlier context and the transcript are preserved." : "Stopped. The unanswered message is available; Send / Retry tries again.");
         else if (!job->error.empty()) self.message(job->error + " The conversation has been preserved.");
+        else if (job->detecting) {
+          const auto& info = job->context;
+          self.message(midnight::sanitize_display_text(job->settings.model) + " — " +
+              (info.reported ? "Server reports " + std::to_string(info.reported) + " context tokens." :
+                  "Server did not report context capacity.") +
+              (info.tokens < 2048 ? " Chat requires at least 2048." :
+                  " Chat will use up to " + std::to_string(info.tokens) + " tokens, including up to " +
+                  std::to_string(std::min(job->settings.selected_model().reply, info.tokens / 2)) + " for the reply."));
+        }
         else if (job->listing) {
           gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(self.model));
           for (const auto& name : job->models) gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(self.model), name.c_str());
@@ -669,7 +685,9 @@ struct Chat {
             std::swap(*it, job->thread);
             it->retry_prompt = job->replacement;
           }
-          if (visible) self.render(true);
+          if (!job->replacement.empty() && it != self.threads.end() && it->title != job->thread.title)
+            self.rebuild();
+          else if (visible) self.render(true);
         }
         self.sensitivity();
       }
@@ -682,7 +700,8 @@ struct Chat {
       auto& job = *static_cast<Job*>(data);
       try {
         const Progress progress = [&job](std::size_t done, std::size_t total) { job.owner->report_progress(done, total); };
-        if (job.listing) job.models = models(job.settings, cancel);
+        if (job.detecting) job.context = context_limit(job.settings, cancel);
+        else if (job.listing) job.models = models(job.settings, cancel);
         else if (job.compacting) job.thread = compact(job.settings, std::move(job.thread), cancel, &job.context, progress, &job.daily);
         else job.thread = complete(job.settings, std::move(job.thread), cancel, &job.context,
             [&job, cancel](const ToolUse& tool, bool local) {
@@ -867,24 +886,55 @@ struct Chat {
     gtk_grid_set_row_spacing(GTK_GRID(usage), 12);
     gtk_grid_set_column_spacing(GTK_GRID(usage), 12);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), usage, gtk_label_new("Usage"));
-    auto spin = [&](int row, const char* label, double value, bool price) {
+    auto spin = [](GtkWidget* page, int row, const char* label, double value, bool price) {
       auto* field = gtk_spin_button_new_with_range(0, price ? 2000 : 2000000000, price ? 0.01 : 1000);
       gtk_spin_button_set_digits(GTK_SPIN_BUTTON(field), price ? 6 : 0);
       gtk_spin_button_set_value(GTK_SPIN_BUTTON(field), value);
       auto* caption = gtk_label_new_with_mnemonic(label);
       gtk_label_set_mnemonic_widget(GTK_LABEL(caption), field);
       gtk_widget_set_halign(caption, GTK_ALIGN_START);
-      gtk_grid_attach(GTK_GRID(usage), caption, 0, row, 1, 1);
-      gtk_grid_attach(GTK_GRID(usage), field, 1, row, 1, 1);
+      gtk_grid_attach(GTK_GRID(page), caption, 0, row, 1, 1);
+      gtk_grid_attach(GTK_GRID(page), field, 1, row, 1, 1);
       return field;
     };
-    auto* daily = spin(0, "Daily tokens across a_ll servers", profiles.daily_limit, false);
-    auto* in_price = spin(1, "Input USD per million to_kens", initial.input_price / 1e6, true);
-    auto* out_price = spin(2, "Output USD per million toke_ns", initial.output_price / 1e6, true);
-    auto* hint = gtk_label_new("Zero daily tokens means unlimited. Usage resets at local midnight and includes summaries and temporary chats. Prices apply to this server profile. Leave both prices at zero to disable cost estimates. Actual provider bills may differ.");
+    auto* daily = spin(usage, 0, "Daily tokens across a_ll servers", profiles.daily_limit, false);
+    auto* in_price = spin(usage, 1, "Input USD per million to_kens", initial.input_price / 1e6, true);
+    auto* out_price = spin(usage, 2, "Output USD per million toke_ns", initial.output_price / 1e6, true);
+    auto* hint = gtk_label_new("Zero daily tokens means unlimited. Usage resets at local midnight and includes summaries and temporary chats. Prices are the server defaults. The Model tab overrides them for one model. Leave both prices at zero to disable cost estimates. Actual provider bills may differ.");
     gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
     gtk_label_set_max_width_chars(GTK_LABEL(hint), 54);
     gtk_grid_attach(GTK_GRID(usage), hint, 0, 3, 2, 1);
+
+    const auto options = initial.selected_model();
+    auto* page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 16);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), page, gtk_label_new("Model"));
+    auto* model_name = gtk_label_new(initial.model.empty() ? "Select a model in the main window first." :
+        midnight::sanitize_display_text(initial.model).c_str());
+    gtk_label_set_ellipsize(GTK_LABEL(model_name), PANGO_ELLIPSIZE_MIDDLE);
+    gtk_label_set_xalign(GTK_LABEL(model_name), 0);
+    gtk_box_pack_start(GTK_BOX(page), model_name, FALSE, FALSE, 0);
+    auto* custom = gtk_check_button_new_with_mnemonic("_Override server defaults for this model");
+    gtk_widget_set_sensitive(custom, !initial.model.empty());
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(custom), initial.overrides.contains(initial.model));
+    gtk_box_pack_start(GTK_BOX(page), custom, FALSE, FALSE, 0);
+    auto* fields = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(fields), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(fields), 12);
+    gtk_box_pack_start(GTK_BOX(page), fields, FALSE, FALSE, 0);
+    g_object_bind_property(custom, "active", fields, "sensitive", G_BINDING_SYNC_CREATE);
+    auto* cap = spin(fields, 0, "Model conte_xt tokens", options.context, false);
+    auto* reserve = spin(fields, 1, "Model reply tokens", options.reply, false);
+    gtk_spin_button_set_range(GTK_SPIN_BUTTON(cap), 2048, 131072);
+    gtk_spin_button_set_range(GTK_SPIN_BUTTON(reserve), 128, 16384);
+    gtk_spin_button_set_increments(GTK_SPIN_BUTTON(cap), 1024, 4096);
+    gtk_spin_button_set_increments(GTK_SPIN_BUTTON(reserve), 128, 1024);
+    auto* model_in = spin(fields, 2, "Input USD per million tokens", options.input_price / 1e6, true);
+    auto* model_out = spin(fields, 3, "Output USD per million tokens", options.output_price / 1e6, true);
+    auto* note_model = gtk_label_new("Use Capacity in the main window to check the server limit. Chat uses the smaller limit. Clear the override to restore the server defaults.");
+    gtk_label_set_line_wrap(GTK_LABEL(note_model), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(note_model), 54);
+    gtk_box_pack_start(GTK_BOX(page), note_model, FALSE, FALSE, 0);
     gtk_widget_show_all(dialog);
     while (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_OK) {
       try {
@@ -938,6 +988,14 @@ struct Chat {
         updated.daily_limit = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(daily));
         next.input_price = static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(in_price)) * 1e6));
         next.output_price = static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(out_price)) * 1e6));
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(custom))) {
+          for (auto* field : {cap, reserve, model_in, model_out}) gtk_spin_button_update(GTK_SPIN_BUTTON(field));
+          next.overrides[next.model] = {
+              gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(cap)),
+              gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(reserve)),
+              static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(model_in)) * 1e6)),
+              static_cast<int>(std::lround(gtk_spin_button_get_value(GTK_SPIN_BUTTON(model_out)) * 1e6))};
+        } else next.overrides.erase(next.model);
         if (adding) {
           auto item = new_server_profile(gtk_entry_get_text(GTK_ENTRY(name)));
           item.settings = std::move(next); updated.selected = item.id;
@@ -1086,6 +1144,70 @@ struct Chat {
       catch (const std::exception& error) { self.error_dialog(error.what()); }
     }), this); return w;
   }
+  void show_find() {
+    gtk_widget_show(find_bar);
+    find_text(false, true);
+    gtk_widget_grab_focus(find_entry);
+    gtk_editable_select_region(GTK_EDITABLE(find_entry), 0, -1);
+  }
+  void find_text(bool backwards, bool restart = false) {
+    if (!gtk_widget_get_visible(find_bar)) return;
+    const auto* query = gtk_entry_get_text(GTK_ENTRY(find_entry));
+    auto* buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(transcript));
+    GtkTextIter first, last, a, b;
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    gtk_label_set_text(GTK_LABEL(find_result), "");
+    if (!*query) { gtk_text_buffer_place_cursor(buffer, &last); return; }
+    auto from = backwards ? last : first;
+    const bool continuing = !restart && gtk_text_buffer_get_selection_bounds(buffer, &a, &b);
+    if (continuing) from = backwards ? a : b;
+    const auto search = backwards ? gtk_text_iter_backward_search : gtk_text_iter_forward_search;
+    const auto flags = static_cast<GtkTextSearchFlags>(GTK_TEXT_SEARCH_CASE_INSENSITIVE | GTK_TEXT_SEARCH_TEXT_ONLY);
+    if (!search(&from, query, flags, &a, &b, nullptr)) {
+      if (!continuing || !search(backwards ? &last : &first, query, flags, &a, &b, nullptr)) {
+        gtk_text_buffer_place_cursor(buffer, &last);
+        gtk_label_set_text(GTK_LABEL(find_result), "No matches");
+        return;
+      }
+      gtk_label_set_text(GTK_LABEL(find_result), "Wrapped");
+    }
+    follow_transcript = false;
+    gtk_text_buffer_select_range(buffer, &a, &b);
+    gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(transcript), gtk_text_buffer_get_insert(buffer), 0, TRUE, 0, 0.4);
+  }
+  void build_find(GtkWidget* right) {
+    find_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_pack_start(GTK_BOX(right), find_bar, FALSE, FALSE, 0);
+    find_entry = gtk_search_entry_new();
+    accessible(find_entry, "Find in conversation");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(find_entry), "Find in conversation");
+    gtk_entry_set_max_length(GTK_ENTRY(find_entry), 512);
+    gtk_box_pack_start(GTK_BOX(find_bar), find_entry, TRUE, TRUE, 0);
+    find_result = gtk_label_new("");
+    gtk_box_pack_start(GTK_BOX(find_bar), find_result, FALSE, FALSE, 0);
+    button(find_bar, "Previous", +[](Chat& s) { s.find_text(true); });
+    button(find_bar, "Next", +[](Chat& s) { s.find_text(false); });
+    button(find_bar, "Close", +[](Chat& s) { gtk_widget_hide(s.find_bar); gtk_widget_grab_focus(s.input); });
+    gtk_widget_show_all(find_bar);
+    gtk_widget_hide(find_bar);
+    gtk_widget_set_no_show_all(find_bar, TRUE);
+    g_signal_connect(find_entry, "search-changed", G_CALLBACK(+[](GtkSearchEntry*, gpointer p) {
+      static_cast<Chat*>(p)->find_text(false, true);
+    }), this);
+    g_signal_connect(window, "key-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventKey* e, gpointer p) -> gboolean {
+      auto& s = *static_cast<Chat*>(p);
+      if ((e->state & GDK_CONTROL_MASK) && e->keyval == GDK_KEY_f) { s.show_find(); return TRUE; }
+      if (!gtk_widget_get_visible(s.find_bar)) return FALSE;
+      if (e->keyval == GDK_KEY_Escape) {
+        gtk_widget_hide(s.find_bar); gtk_widget_grab_focus(s.input); return TRUE;
+      }
+      if (e->keyval == GDK_KEY_F3 || (gtk_widget_has_focus(s.find_entry) &&
+          (e->keyval == GDK_KEY_Return || e->keyval == GDK_KEY_KP_Enter))) {
+        s.find_text(e->state & GDK_SHIFT_MASK); return TRUE;
+      }
+      return FALSE;
+    }), this);
+  }
   static int transcript_offset(GtkTextView* view, GdkEventButton* event) {
     const auto type = gtk_text_view_get_window_type(view, event->window);
     if (type != GTK_TEXT_WINDOW_TEXT) return -1;
@@ -1138,6 +1260,8 @@ struct Chat {
     gtk_entry_set_max_length(GTK_ENTRY(gtk_bin_get_child(GTK_BIN(model))), 256);
     gtk_box_pack_start(GTK_BOX(bar), model, TRUE, TRUE, 0);
     refresh = button(bar, "_Refresh models", +[](Chat& s) { s.start(true); });
+    detect = button(bar, "Ca_pacity", +[](Chat& s) { s.start(true, false, {}, true); });
+    gtk_widget_set_tooltip_text(detect, "Check the selected model’s context limit without sending a conversation");
     settings_button = button(bar, "S_ettings", +[](Chat& s) { s.configure(); });
     stats_button = button(bar, "Stats", +[](Chat& s) { s.show_stats(); });
     gtk_widget_set_tooltip_text(stats_button, "Show per-model token usage and throughput for this session");
@@ -1158,6 +1282,7 @@ struct Chat {
     gtk_widget_set_tooltip_text(temp, "New conversation kept in memory only until deletion or exit");
     auto* right = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6); gtk_widget_set_margin_start(right, 8);
     gtk_paned_pack2(GTK_PANED(pane), right, TRUE, FALSE);
+    build_find(right);
     transcript = gtk_text_view_new(); accessible(transcript, "Conversation transcript");
     display.init(GTK_TEXT_VIEW(transcript));
     gtk_widget_set_tooltip_text(transcript, "Right-click a reply to copy Markdown, code or a link address.");
@@ -1180,7 +1305,12 @@ struct Chat {
       if (event->type != GDK_BUTTON_RELEASE || event->button.button != 1 ||
           gtk_text_buffer_get_has_selection(gtk_text_view_get_buffer(view))) return;
       auto& s = *static_cast<Chat*>(p);
-      const auto url = s.display.link(transcript_offset(view, &event->button));
+      const int offset = transcript_offset(view, &event->button);
+      if (auto index = s.display.version_at(offset)) {
+        s.view_versions(index);
+        return;
+      }
+      const auto url = s.display.link(offset);
       if (!url.empty()) s.open_link(url, event->button.time);
     }), this);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(transcript), FALSE);
@@ -1205,6 +1335,7 @@ struct Chat {
     auto* actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6); gtk_box_pack_start(GTK_BOX(right), actions, FALSE, FALSE, 0);
     send = button(actions, "_Send / Retry", +[](Chat& s) { s.start(false); });
     stop = button(actions, "S_top", +[](Chat& s) { if (s.cancellable) g_cancellable_cancel(s.cancellable); });
+    button(actions, "_Find", +[](Chat& s) { s.show_find(); });
     markdown = gtk_check_button_new_with_label("Markdown");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(markdown), TRUE);
     gtk_widget_set_tooltip_text(markdown, "Format assistant replies. Turn off to see the original text.");
