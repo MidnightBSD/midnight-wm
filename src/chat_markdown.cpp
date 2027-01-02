@@ -49,6 +49,66 @@ int columns(View s) {
   return count;
 }
 
+// Highlight a bounded number of tokens in the existing text. Never parse
+// code as markup or pass a language supplied by a model to an external tool.
+void highlight(FormattedReply& out, View code, int start, std::string lang) {
+  std::transform(lang.begin(), lang.end(), lang.begin(), [](char c) { return g_ascii_tolower(c); });
+  const auto one_of = [](View word, View words) {
+    if (word.size() > 32) return false;
+    return words.contains(" " + std::string(word) + " ");
+  };
+  const bool shell = one_of(lang, " sh shell bash zsh ksh console ");
+  const bool python = one_of(lang, " python py python3 ");
+  const bool sql = lang == "sql";
+  const bool json = lang == "json";
+  const bool c_style = one_of(lang, " c cpp c++ c# cs csharp java js javascript ts typescript go rust rs swift php kotlin ");
+  if (!shell && !python && !sql && !json && !c_style) return;
+  std::size_t i = 0;
+  while (i < code.size() && out.spans.size() < 1536) {
+    const auto begin = i;
+    const char c = code[i++];
+    const auto next = [&] { return i < code.size() ? code[i] : '\0'; };
+    const char* style = nullptr;
+    if (((shell || python) && c == '#') || (sql && c == '-' && next() == '-') ||
+        (c_style && c == '/' && next() == '/')) {
+      while (i < code.size() && next() != '\n') ++i;
+      style = "syntax-comment";
+    } else if ((c_style || sql) && c == '/' && next() == '*') {
+      const auto end = code.find("*/", i + 1);
+      i = end == View::npos ? code.size() : end + 2;
+      style = "syntax-comment";
+    } else if (c == '"' || (!json && (c == '\'' || c == '\x60'))) {
+      while (i < code.size() && next() != '\n') {
+        const auto ch = code[i++];
+        if (ch == c) break;
+        if (ch == '\\' && i < code.size()) ++i;
+      }
+      style = "syntax-string";
+    } else if (g_ascii_isdigit(c)) {
+      while (g_ascii_isalnum(next()) || next() == '.' || next() == '_') ++i;
+      style = "syntax-number";
+    } else if (g_ascii_isalpha(c) || c == '_') {
+      while (g_ascii_isalnum(next()) || next() == '_') ++i;
+      const auto word = code.substr(begin, i - begin);
+      if (sql && word.size() <= 32) {
+        std::string lower(word);
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](char ch) { return g_ascii_tolower(ch); });
+        if (one_of(lower, " select insert update delete from where into values as order by group join on and or not set limit create table null ")) style = "syntax-keyword";
+      } else if (one_of(word, " true false null ") ||
+          (shell && one_of(word, " echo cd printf export local then elif fi do done case esac in function exit ")) ||
+          (python && one_of(word, " def import from in as with elif except finally pass yield print True False None and or not is lambda ")) ||
+          (c_style && one_of(word, " auto bool char const double enum float fn function int let long new public private static struct switch case typedef unsigned var void include namespace using package string std pub mut impl interface type ")) ||
+          (!json && one_of(word, " if else for while return break continue try catch throw class async await ")))
+        style = "syntax-keyword";
+    } else if (static_cast<unsigned char>(c) >= 128) {
+      i = g_utf8_next_char(code.data() + begin) - code.data();
+    }
+    const int end = start + g_utf8_strlen(code.data() + begin, i - begin);
+    if (style) out.spans.push_back({start, end, style});
+    start = end;
+  }
+}
+
 struct Renderer {
   FormattedReply out;
   int offset{};
@@ -198,6 +258,7 @@ struct Renderer {
                 return g_ascii_isalnum(c) || c == '-' || c == '+' || c == '#' || c == '_' || c == '.';
               });
           out.spans.back().language = valid ? std::string(language) : "Code";
+          if (valid) highlight(out, value, begin, out.spans.back().language);
         }
         break;
       }

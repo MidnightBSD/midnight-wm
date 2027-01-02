@@ -18,7 +18,15 @@ inline constexpr std::size_t max_thread_messages = 100000;
 inline constexpr std::size_t max_title_bytes = 256, max_summary_bytes = 32768,
     max_message_bytes = 256 * 1024, max_tool_arguments_bytes = 4096, max_tool_result_bytes = 8192;
 
+struct ModelSettings {
+  int context, reply, input_price, output_price;
+};
 struct Settings {
+  std::map<std::string, ModelSettings> overrides;
+  ModelSettings selected_model() const {
+    if (auto it = overrides.find(model); it != overrides.end()) return it->second;
+    return {context, reply, input_price, output_price};
+  }
   std::string provider{"ollama"};
   std::string url{"http://localhost/v1"}, model, token;
   int port{11434}, context{8192}, reply{1024};
@@ -73,10 +81,12 @@ struct ToolUse { std::string id, name, arguments, result; };
 struct Message {
   std::string role, text;
   std::vector<ToolUse> tools{};
+  std::int64_t timestamp{}; // UTC seconds, zero for legacy messages.
 };
 struct Alternative {
   std::string prompt;
   Message answer;
+  std::int64_t prompt_time{};
 };
 // The selected turn lives in messages. Only that turn can enter API requests,
 // summaries and token estimates. Other versions are ordered by creation.
@@ -98,6 +108,7 @@ struct Thread {
   bool can_regenerate() const {
     return messages.size() >= compacted + 2 && messages.size() % 2 == 0;
   }
+  void update_title();
   void select_version(std::size_t position);
   void prepare_replacement(const std::string& prompt);
   // Per-session state, never written to the transcript.
@@ -126,6 +137,7 @@ struct ContextInfo {
   // Estimated tokens the context occupies after the operation, and how they
   // were counted: the local estimate or the server's tokenizer.
   int used{};
+  int reported{}; // Server context window before applying local caps, zero if unknown.
   std::string tokenizer{"local estimate"};
   std::uint64_t input_tokens{}, output_tokens{}, summary_tokens{};
   std::size_t summaries{}, requests{};

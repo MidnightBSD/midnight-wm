@@ -5,6 +5,7 @@
 import http.server
 import json
 import os
+from pathlib import Path
 import ssl
 import subprocess
 import sys
@@ -178,6 +179,8 @@ try:
         env['MIDNIGHT_TEST_HTTPS_PORT'] = str(https_server.server_port)
         env['MIDNIGHT_TEST_HTTPS_CA'] = cert_path
         subprocess.run([sys.argv[1], 'http://127.0.0.1/v1', str(server.server_port), root], env=env, check=True, timeout=45)
+        versions = json.loads((Path(root) / "data/boundary.json").read_text())
+        assert versions['version'] == 2 and versions['threads'][0]['messages'][-1]['alternatives']
     assert any(body and body.get('model') == 'fixture-capped' and 0 < body['max_tokens'] < 128
                for _, _, body in requests), 'reply allowance exceeded remaining budget'
     assert not any('/over-budget/' in path for path, _, _ in requests), 'exhausted budget contacted server'
@@ -185,6 +188,9 @@ try:
     for prefix in ('/dated/', '/no-delay/'):
         assert sum(path.startswith(prefix) for path, _, _ in requests) == 1, 'metadata rate limit ignored'
     contexts = [body['messages'] for _, _, body in requests if body and 'messages' in body]
+    assert all('timestamp' not in m and 'alternatives' not in m for row in contexts for m in row)
+    assert any(body and body.get('model') == 'fixture-stream' and body['max_tokens'] == 512
+               for _, _, body in requests), 'model reply override ignored'
     assert all(sum(m['role'] == 'system' for m in row) == 1 for row in contexts)
     assert any(m['role'] == 'user' and 'Generated earlier summary' in m['content'] and
                'Robin enjoys walking by the sea.' in m['content'] for row in contexts for m in row)

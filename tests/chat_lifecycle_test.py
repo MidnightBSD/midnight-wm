@@ -92,6 +92,8 @@ with tempfile.TemporaryDirectory(prefix="midnight-chat-lifecycle-") as temporary
             try:
                 if process.wait(timeout=50):
                     raise RuntimeError("Chat lifecycle checks failed")
+                # Check even the requests intentionally answered with HTTP 500.
+                assert requests[:5] == [["Streaming check"]] * 4 + [["Edited question"]], requests
             finally:
                 fixture.shutdown()
                 fixture.server_close()

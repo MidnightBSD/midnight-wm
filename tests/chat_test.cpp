@@ -96,6 +96,8 @@ int main(int argc, char** argv) {
     if (argc > 4) { g_object_unref(cancel); return 0; }
     {
       auto versions = restored.front();
+      versions.messages[14].timestamp = 1700000000;
+      versions.messages.back().timestamp = 1700000001;
       versions.messages.back().tools.push_back({"id", "fixture", "{}", "first result"});
       rejects([&] { versions.prepare_replacement("  "); });
       versions.prepare_replacement("Revised question");
@@ -110,6 +112,8 @@ int main(int argc, char** argv) {
       require(versions.messages[14].text == "Revised question" && versions.messages.back().tools.empty(),
           "Wrong prompt or tools for selected version");
       versions.select_version(0);
+      require(versions.messages[14].timestamp == 1700000000 && versions.messages.back().timestamp == 1700000001,
+          "Version timestamps lost");
       require(versions.messages.back().tools.at(0).result == "first result", "Lost alternative tool result");
       versions.select_version(2);
       require(versions.messages.back().text == "Third answer", "Lost newest version");
@@ -127,6 +131,7 @@ int main(int argc, char** argv) {
     auto streamed = priced;
     require(streamed.streaming, "Streaming default off");
     streamed.model = "fixture-stream";
+    streamed.overrides[streamed.model] = {4096, 512, 1000000, 3000000};
     DailyBudget stream_day{root / "data/stream-day.json", 3000};
     ContextInfo streamed_info;
     std::vector<std::string> fragments;
@@ -135,7 +140,7 @@ int main(int argc, char** argv) {
     require(fragments == std::vector<std::string>{"Hi 海", "!"} && result.messages.back().text == "Hi 海!",
         "Streamed text assembly failed");
     require(stream_day.used() == 150 && !streamed_info.estimated && streamed_info.first_token_seconds > 0 &&
-        std::abs(streamed_info.cost_usd - 0.000390) < 1e-10, "Streamed usage or timing wrong");
+        streamed_info.tokens == 4096 && std::abs(streamed_info.cost_usd - 0.000210) < 1e-10, "Streamed usage or timing wrong");
     // With no provider timing the rate uses the actual request duration.
     require(streamed_info.tokens_per_second > 0 &&
         streamed_info.first_token_seconds + 0.15 < 30.0 / streamed_info.tokens_per_second,
@@ -210,6 +215,9 @@ int main(int argc, char** argv) {
     require(context_limit(discovered, cancel).tokens == 2048, "Discovery raised the configured cap");
     discovered.context = 16384; discovered.model = "fixture-metadata";
     require(context_limit(discovered, cancel).tokens == 4096, "Gateway metadata not detected");
+    discovered.overrides["fixture-metadata"] = {3072, 512, 0, 0};
+    const auto model_cap = context_limit(discovered, cancel);
+    require(model_cap.tokens == 3072 && model_cap.reported == 4096, "Lost model cap or advertised capacity");
     discovered.model = "fixture-invalid";
     require(context_limit(discovered, cancel).tokens == 16384, "Malformed metadata accepted");
     discovered.model = "fixture-unloaded";
@@ -312,9 +320,19 @@ int main(int argc, char** argv) {
     second.settings.context = 16384; second.settings.system_information = true;
     profiles.daily_limit = 120000;
     second.settings.input_price = 1500000; second.settings.output_price = 3500000;
+    second.settings.overrides["second-model"] = {4096, 256, 0, 750000};
     profiles.selected = second.id; profiles.servers.push_back(second);
     save_server_profiles(profile_path, profiles);
     const auto reloaded_profiles = load_server_profiles(profile_path);
+    auto switched = reloaded_profiles.servers.at(1).settings;
+    require(switched.selected_model().context == 4096 && switched.selected_model().reply == 256 &&
+        switched.selected_model().input_price == 0 && switched.selected_model().output_price == 750000,
+        "Model override lost");
+    switched.model = "other";
+    require(switched.selected_model().context == 16384 && switched.selected_model().input_price == 1500000,
+        "Override leaked to another model");
+    switched.overrides["bad"] = {2048, 2048, 1, 1};
+    rejects([&] { save_settings(root / "invalid-model.json", switched); });
     require(reloaded_profiles.daily_limit == 120000 && reloaded_profiles.servers.at(1).settings.input_price == 1500000 &&
         reloaded_profiles.servers.at(1).settings.output_price == 3500000, "Budget or cost settings lost");
     require(reloaded_profiles.selected == second.id && reloaded_profiles.servers.size() == 2 &&
@@ -375,6 +393,10 @@ int main(int argc, char** argv) {
     boundary.summary = "Earlier conversation.";
     boundary = complete(s, std::move(boundary), cancel);
     require(boundary.messages.size() == max_thread_messages, "Final allowed reply was rejected");
+    boundary.prepare_replacement("Regenerate at limit");
+    boundary = complete(s, std::move(boundary), cancel);
+    require(boundary.messages.size() == max_thread_messages && boundary.versions.size() == 1,
+        "Regeneration should reuse the last turn at the message limit");
     const auto boundary_path = root / "data/boundary.json";
     save_threads(boundary_path, {boundary});
     require(load_threads(boundary_path)[0].messages.size() == max_thread_messages, "Boundary history cannot reload");

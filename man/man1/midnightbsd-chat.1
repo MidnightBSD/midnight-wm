@@ -44,10 +44,19 @@ requests.
 .Pp
 Select conversations on the left or create a new conversation.
 Control+Enter sends a message; Enter inserts a newline.
+Control+F opens a case-insensitive search of the displayed transcript.
+Enter or F3 advances to the next match.
+Hold Shift to move backwards.
+Escape returns to the editor.
+New messages display their date and time in the local time zone.
+Messages without a recorded timestamp stay undated.
+.Pp
 Whitespace alone does not send a message or replace an unanswered message.
 Replies stream into the transcript with Markdown formatting enabled.
 Clear the Markdown checkbox beside Stop to view the original text.
 The setting lasts for the session.
+Language labels on fenced code blocks enable basic syntax highlighting
+for shell, Python, C, C++, JavaScript, JSON, SQL and other common languages.
 Use Copy code above a code block to copy the text without Markdown fences.
 Right-click a completed reply for Copy Markdown or formatted code for Copy code.
 Formatting supports CommonMark, simple strikethrough and rectangular pipe
@@ -113,6 +122,8 @@ The full conversation remains visible locally.
 Summaries can lose details.
 Reset context excludes earlier turns from future requests without deleting
 them from the transcript.
+Capacity checks the selected model without sending conversation content.
+It displays the reported window, when available, and the effective limit.
 The configured context size is a fallback and an upper bound.
 Before each reply or compaction, the app checks model metadata and, for
 conventional /v1 endpoints, Ollama's /api/ps context_length for the selected
@@ -153,6 +164,10 @@ charges.
 Provider bills may differ from the local estimate.
 .Pp
 Set input and output rates in USD per million tokens for the server profile.
+To override these rates, context size and reply allowance for one model,
+select the model and enable the override in Settings / Model.
+Each profile can store overrides for up to 256 exact model names.
+Clear the override to use the server defaults again.
 Leave both at zero to omit cost estimates.
 The estimate uses the rates at request time and excludes separate search
 fees, discounts and taxes.
@@ -215,6 +230,9 @@ loopback asks for confirmation first.
 Endpoint, model, authentication and token limits (mode 0600).
 .It Pa $XDG_DATA_HOME/midnightbsd-chat/conversations.json
 Saved conversation transcripts and summaries (mode 0600).
+Chat reads version 1 histories and writes version 2 when timestamps or
+alternate replies are present.
+Older builds reject version 2 to avoid discarding those fields.
 .It Pa $XDG_DATA_HOME/midnightbsd-chat/daily-usage.json
 Local date and aggregate token count only (mode 0600).
 .El

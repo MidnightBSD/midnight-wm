@@ -74,7 +74,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if getattr(self.server, 'secondary', False):
             self.respond({'data': [{'id': 'second-model'}]})
             return
-        self.respond({'data': [{'id': args.model}, {'id': 'second-model'}]})
+        self.respond({'data': [{'id': args.model, 'max_context_length': 16384}, {'id': 'second-model'}]})
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if self.path.endswith('/tokenize'):
@@ -186,11 +186,15 @@ try:
     time.sleep(1)
     # Inspect the actual populated dropdown visually in the saved screenshot.
     g = geometry(window)
-    run('xdotool', 'mousemove', str(g['X'] + g['WIDTH'] - 260), str(g['Y'] + 60), 'click', '1')
+    run('xdotool', 'mousemove', str(g['X'] + g['WIDTH'] - 345), str(g['Y'] + 60), 'click', '1')
     run('import', '-window', 'root', str(root / 'models.png'))
     key('Escape')
     focus_input(window)
     if server:
+        key('alt+p')
+        time.sleep(.5)
+        run('import', '-window', window, str(root / 'capacity.png'))
+        focus_input(window)
         check_blank_send()
     type_text('My name is Robin. Greet me briefly.')
     if server:
@@ -212,6 +216,10 @@ try:
         assert threads()[0]['messages'][1]['content'] == markdown_reply
         time.sleep(.4)  # Let GTK lay out inline controls and scroll to the reply.
         run('import', '-window', window, str(root / 'markdown.png'))
+        key('ctrl+f'); type_text('ROBIN'); time.sleep(.4)
+        key('Return')
+        run('import', '-window', window, str(root / 'find.png'))
+        key('Escape')
     if args.tools:
         tools_used = threads()[0]['messages'][1]['tools']
         assert tools_used[0]['name'] == 'system_information'
@@ -258,6 +266,14 @@ try:
     key('alt+k'); key('ctrl+a'); type_text('2.25')
     key('Tab'); key('ctrl+a'); type_text('5')
     run('import', '-window', dialog, str(root / 'usage.png'))
+    # GtkSpinButton consumes Ctrl+PageDown. Select the Model tab directly.
+    run('xdotool', 'mousemove', '--window', dialog, '286', '20', 'click', '1')
+    key('alt+o')
+    key('alt+x'); key('ctrl+a'); type_text('6144')
+    key('Tab'); key('ctrl+a'); type_text('512')
+    key('Tab'); key('ctrl+a'); type_text('1.5')
+    key('Tab'); key('ctrl+a'); type_text('3')
+    run('import', '-window', dialog, str(root / 'model.png'))
     key('alt+s')
     until(lambda: not visible('Chat Settings'), 'settings did not save')
     saved_profiles = json.loads(settings.read_text())
@@ -267,6 +283,8 @@ try:
     assert saved['request_timeout'] == 1200
     assert saved_profiles['daily_limit'] == 200000
     assert saved['input_price'] == 2250000 and saved['output_price'] == 5000000
+    assert saved['model_overrides'] == [dict(model=args.model, context=6144, reply=512,
+                                              input_price=1500000, output_price=3000000)]
     assert saved['tool_rounds'] == 12 and saved['tool_calls'] == 24
     if args.tools:
         assert saved['system_information'] is True

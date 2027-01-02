@@ -103,12 +103,20 @@ void write(const std::filesystem::path& path, const std::string& data) {
   auto result = write_private_state(path, data);
   if (!result) fail(result.error());
 }
-void validate(const Settings& s) {
+void validate_model(const ModelSettings& s) {
   if (s.input_price < 0 || s.output_price < 0 || s.input_price > 2000000000 || s.output_price > 2000000000)
     fail("Token prices must be between 0 and 2000 USD per million.");
-  if (!find_provider_preset(s.provider)) fail("Unknown endpoint provider.");
   if (s.context < 2048 || s.context > 131072 || s.reply < 128 || s.reply > 16384 || s.reply > s.context / 2)
     fail("Context must be 2048–131072 tokens; reply must be 128–16384 and at most half the context.");
+}
+void validate(const Settings& s) {
+  if (!find_provider_preset(s.provider)) fail("Unknown endpoint provider.");
+  validate_model({s.context, s.reply, s.input_price, s.output_price});
+  if (s.overrides.size() > 256) fail("Too many model overrides (maximum 256 per server).");
+  for (const auto& [model, options] : s.overrides) {
+    if (model.empty() || model.size() > 256 || !has_message_text(model)) fail("Invalid model override name.");
+    validate_model(options);
+  }
   if (s.tool_rounds < 1 || s.tool_rounds > 32 || s.tool_calls < 1 || s.tool_calls > 64 || s.request_timeout < 60 || s.request_timeout > 3600)
     fail("Tool rounds must be 1–32, calls 1–64, and request timeout 60–3600 seconds.");
   if (s.model.size() > 256 || s.token.size() > 4096 || s.url.size() > 2048 || s.tls_ca_file.size() > 4096)
@@ -647,7 +655,8 @@ ContextInfo context_limit(const Settings& s, GCancellable* cancel) {
       for (guint i = 0; i < json_array_get_length(rows); ++i) {
         auto* row = object(json_array_get_element(rows, i));
         if (string(row, "id") != s.model) continue;
-        for (const auto* key : {"context_length", "context_window", "contextWindow", "max_model_len"})
+        for (const auto* key : {"context_length", "context_window", "contextWindow", "max_model_len",
+            "max_context_length", "max_context_tokens", "max_input_tokens"})
           accept(row, key, "model metadata");
       }
     } catch (const RateLimited&) { throw; }
@@ -675,8 +684,10 @@ ContextInfo context_limit(const Settings& s, GCancellable* cancel) {
     if (reachable) remember_discovery(cache_key, d);
     found = d;
   }
-  ContextInfo result{s.context, "configured limit (server did not report a limit)"};
-  if (found->reported > s.context) result.source = "configured cap (server reports a larger limit)";
+  const int cap = s.selected_model().context;
+  ContextInfo result{cap, "configured limit (server did not report a limit)"};
+  result.reported = found->reported;
+  if (found->reported > cap) result.source = "configured cap (server reports a larger limit)";
   else if (found->reported > 0) { result.tokens = found->reported; result.source = found->source; }
   return result;
 }
@@ -741,7 +752,10 @@ Runtime runtime(const Settings& configured, const Thread& t, GCancellable* cance
   if (detected.tokens < 2048) fail("Server reports fewer than 2048 context tokens. Increase the server's context allocation.");
   Runtime r{configured, info, daily};
   r.settings.context = detected.tokens;
-  r.settings.reply = std::min(r.settings.reply, r.settings.context / 2);
+  const auto options = configured.selected_model();
+  r.settings.reply = std::min(options.reply, r.settings.context / 2);
+  r.settings.input_price = options.input_price;
+  r.settings.output_price = options.output_price;
   calibrate(r, t, cancel);
   if (info) { detected.tokenizer = r.tokenizer; *info = std::move(detected); }
   return r;
@@ -852,6 +866,16 @@ Settings profile_settings(JsonObject* o) {
   if (json_object_has_member(o, "request_timeout")) s.request_timeout = number(o, "request_timeout", 60, 3600);
   if (json_object_has_member(o, "input_price")) s.input_price = number(o, "input_price", 0, 2000000000);
   if (json_object_has_member(o, "output_price")) s.output_price = number(o, "output_price", 0, 2000000000);
+  if (json_object_has_member(o, "model_overrides")) {
+    auto* entries = array(member(o, "model_overrides"));
+    if (json_array_get_length(entries) > 256) fail("Too many model overrides.");
+    for (guint i = 0; i < json_array_get_length(entries); ++i) {
+      auto* row = object(json_array_get_element(entries, i));
+      ModelSettings options{number(row, "context", 2048, 131072), number(row, "reply", 128, 16384),
+          number(row, "input_price", 0, 2000000000), number(row, "output_price", 0, 2000000000)};
+      if (!s.overrides.emplace(string(row, "model"), options).second) fail("Duplicate model override.");
+    }
+  }
   auto* auth = member(o, "authenticate");
   if (!JSON_NODE_HOLDS_VALUE(auth) || json_node_get_value_type(auth) != G_TYPE_BOOLEAN) fail("Invalid authentication setting");
   s.authenticate = json_node_get_boolean(auth);
@@ -887,6 +911,16 @@ void profile_settings(Builder& b, const Settings& s) {
   b.integer("port", s.port); b.integer("context", s.context); b.integer("reply", s.reply);
   b.integer("tool_rounds", s.tool_rounds); b.integer("tool_calls", s.tool_calls); b.integer("request_timeout", s.request_timeout);
   b.integer("input_price", s.input_price); b.integer("output_price", s.output_price);
+  if (!s.overrides.empty()) {
+    b.key("model_overrides"); b.begin_array();
+    for (const auto& [model, options] : s.overrides) {
+      b.begin(); b.text("model", model);
+      b.integer("context", options.context); b.integer("reply", options.reply);
+      b.integer("input_price", options.input_price); b.integer("output_price", options.output_price);
+      b.end();
+    }
+    b.end_array();
+  }
   b.boolean("file_search", s.file_search); b.boolean("system_information", s.system_information);
   b.boolean("package_queries", s.package_queries); b.boolean("web_search", s.web_search);
   b.text("search_provider", s.search_provider); b.text("search_url", s.search_url); b.text("search_token", s.search_token); b.end();
@@ -970,16 +1004,25 @@ void save_server_profiles(const std::filesystem::path& path, const ServerProfile
   }
   b.end_array(); b.end(); write(path, b.finish());
 }
+void Thread::update_title() {
+  if (messages.empty()) return;
+  const auto& prompt = messages.front().text;
+  title.assign(prompt, 0, g_utf8_offset_to_pointer(prompt.c_str(),
+      std::min<glong>(60, g_utf8_strlen(prompt.c_str(), -1))) - prompt.c_str());
+  std::replace(title.begin(), title.end(), '\n', ' ');
+}
 void Thread::prepare_replacement(const std::string& prompt) {
   if (!can_regenerate() || !has_message_text(prompt) || prompt.size() > max_message_bytes)
     fail("Choose a completed turn in the active context and enter a valid question.");
   auto& history = versions[messages.size() - 1];
   if (history.others.size() >= max_versions - 1) fail("This turn has reached the 32-version limit.");
   history.others.insert(history.others.begin() + history.selected,
-      Alternative{messages[messages.size() - 2].text, std::move(messages.back())});
+      Alternative{messages[messages.size() - 2].text, std::move(messages.back()), messages[messages.size() - 2].timestamp});
   history.selected = history.others.size();
   messages.pop_back();
+  if (messages.back().text != prompt) messages.back().timestamp = g_get_real_time() / G_USEC_PER_SEC;
   messages.back().text = prompt;
+  if (messages.size() == 1) update_title();
   retry_prompt.clear();
 }
 void Thread::select_version(std::size_t position) {
@@ -990,15 +1033,25 @@ void Thread::select_version(std::size_t position) {
     const bool forward = position > history.selected;
     auto& alt = history.others.at(forward ? history.selected : history.selected - 1);
     std::swap(messages[messages.size() - 2].text, alt.prompt);
+    std::swap(messages[messages.size() - 2].timestamp, alt.prompt_time);
     std::swap(messages.back(), alt.answer);
     if (forward) ++history.selected;
     else --history.selected;
   }
+  if (messages.size() == 2) update_title();
   retry_prompt.clear();
 }
 namespace {
+std::int64_t saved_time(JsonObject* row, const char* key) {
+  if (!json_object_has_member(row, key)) return 0;
+  auto* n = member(row, key);
+  if (!JSON_NODE_HOLDS_VALUE(n) || json_node_get_value_type(n) != G_TYPE_INT64 ||
+      json_node_get_int(n) < 0 || json_node_get_int(n) > 253402300799LL) fail("Invalid message timestamp.");
+  return json_node_get_int(n);
+}
 Message saved_message(JsonObject* m, std::string_view expected) {
   Message message{string(m, "role"), string(m, "content")};
+  message.timestamp = saved_time(m, "timestamp");
   if (message.role != expected || message.text.size() > max_message_bytes)
     fail("Invalid conversation message");
   if (json_object_has_member(m, "tools")) {
@@ -1015,6 +1068,7 @@ Message saved_message(JsonObject* m, std::string_view expected) {
   return message;
 }
 void write_message(Builder& b, const Message& m) {
+  if (m.timestamp) b.integer("timestamp", m.timestamp);
   b.text("role", m.role); b.text("content", bounded(m.text, max_message_bytes));
   if (!m.tools.empty()) {
     b.key("tools"); b.begin_array();
@@ -1031,7 +1085,7 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
   const auto data = read(path);
   if (data.empty()) return {};
   Document doc(data); auto* root = object(doc.root());
-  (void)number(root, "version", 1, 1);
+  (void)number(root, "version", 1, 2);
   auto* rows = array(member(root, "threads"));
   if (json_array_get_length(rows) > 1000) fail("Too many conversations");
   std::vector<Thread> result;
@@ -1064,7 +1118,7 @@ std::vector<Thread> load_threads(const std::filesystem::path& path) {
           auto* entry = object(json_array_get_element(list, k));
           auto prompt = string(entry, "prompt");
           if (!has_message_text(prompt) || prompt.size() > max_message_bytes) fail("Invalid saved prompt.");
-          versions.others.push_back({std::move(prompt), saved_message(entry, "assistant")});
+          versions.others.push_back({std::move(prompt), saved_message(entry, "assistant"), saved_time(entry, "prompt_time")});
         }
       }
     }
@@ -1079,7 +1133,13 @@ void save_threads(const std::filesystem::path& path, const std::vector<Thread>& 
   if (std::any_of(threads.begin(), threads.end(), [](const auto& t) {
         return !t.temporary && t.messages.size() > max_thread_messages;
       })) fail("Conversation message limit reached (100000). Start a new conversation.");
-  Builder b; b.begin(); b.integer("version", 1); b.key("threads"); b.begin_array();
+  // Older clients reject unknown versions instead of silently discarding
+  // fields they cannot round-trip when saving another conversation.
+  const bool extended = std::any_of(threads.begin(), threads.end(), [](const Thread& t) {
+    return !t.temporary && (!t.versions.empty() || std::any_of(t.messages.begin(), t.messages.end(),
+        [](const Message& m) { return m.timestamp != 0; }));
+  });
+  Builder b; b.begin(); b.integer("version", extended ? 2 : 1); b.key("threads"); b.begin_array();
   // Clamp every bounded field so the file always satisfies load_threads; a
   // producer exceeding its limit must never lock the user out of history.
   for (const auto& t : threads) {
@@ -1103,6 +1163,7 @@ void save_threads(const std::filesystem::path& path, const std::vector<Thread>& 
           if (alt.answer.role != "assistant" || alt.prompt.size() > max_message_bytes || !has_message_text(alt.prompt))
             fail("Invalid reply version.");
           b.begin(); b.text("prompt", alt.prompt);
+          if (alt.prompt_time) b.integer("prompt_time", alt.prompt_time);
           write_message(b, alt.answer);
           b.end();
         }
@@ -1220,6 +1281,7 @@ Thread complete(const Settings& configured, Thread t, GCancellable* cancel, Cont
       messages.back() = final;
     }
   }
+  final.timestamp = g_get_real_time() / G_USEC_PER_SEC;
   t.messages.push_back(std::move(final));
   if (info) {
     info->used = used_tokens(r, t);
