@@ -474,7 +474,7 @@ std::string web(const Settings& settings, const std::string& query, GCancellable
   return search_result_text(data, brave);
 }
 }
-bool tools_enabled(const Settings& s) { return s.man_page || s.file_search || s.system_information || s.package_queries || s.web_search; }
+bool tools_enabled(const Settings& s) { return s.workspace_files || s.command_mode || s.man_page || s.file_search || s.system_information || s.package_queries || s.web_search; }
 namespace {
 std::optional<unsigned long long> leading_number(std::string_view text) {
   while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
@@ -540,6 +540,7 @@ std::optional<unsigned long long> proc_uptime_seconds(const std::string& uptime)
   return leading_number(uptime);
 }
 void validate_tool_settings(const Settings& s) {
+  validate_workspace(s);
   if (s.search_provider != "brave" && s.search_provider != "searxng") fail("Unknown search provider.");
   if (s.search_token.size() > 4096 || s.search_url.size() > 2048) fail("Search settings are too long.");
   for (unsigned char c : s.search_token) if (c < 33 || c > 126) fail("Search API key must contain only visible ASCII characters.");
@@ -561,6 +562,18 @@ std::string tool_definitions(const Settings& s) {
       R"(","parameters":{"type":"object","properties":)" + properties + R"(,"required":)" + required + R"(,"additionalProperties":false}}})";
   };
   const char* query = R"({"query":{"type":"string","description":"Literal search text, at most 256 bytes"}})";
+  const char* path = R"({"path":{"type":"string","description":"Relative workspace path, no hidden components"}})";
+  add(s.workspace_files, "list_directory", "List a workspace directory. Use . for the root.", path, R"(["path"])");
+  add(s.workspace_files, "read_file", "Read a UTF-8 workspace file. Optional one-based starting line.",
+      R"({"path":{"type":"string"},"start_line":{"type":"integer","minimum":1,"maximum":262144}})", R"(["path"])");
+  add(s.workspace_files, "search_files", "Search literal text in up to 64 small UTF-8 files directly in a workspace directory. Use . for root.",
+      R"({"path":{"type":"string"},"query":{"type":"string"}})", R"(["path","query"])");
+  add(s.command_mode != 0, "run_shell_command", s.command_mode == 1 ?
+      "Only exact diagnostics: pwd, id, uptime, uname -a, df -h. No additional arguments." :
+      "Run a single printable ASCII /bin/sh command in the configured directory with approval. Limit 15 seconds.",
+      R"({"command":{"type":"string","maxLength":1024}})", R"(["command"])");
+  add(s.command_mode == 2, "git_status", "Show Git status for the trusted workspace.", "{}", "[]");
+  add(s.command_mode == 2, "git_diff", "Show tracked changes against HEAD in the trusted workspace.", "{}", "[]");
   add(s.file_search, "file_search", "Search indexed filenames on the user's desktop computer. Returns up to 20 readable paths, not file contents. Index may be stale.", query, R"(["query"])");
   add(s.man_page, "man_page", "Read an installed manual page by name, for example ls or mport. Optionally select a section or continue at a line. Cite name(section).",
       R"({"name":{"type":"string","maxLength":96},"section":{"type":"string","maxLength":5},"start_line":{"type":"integer","minimum":1,"maximum":100000}})", R"(["name"])");

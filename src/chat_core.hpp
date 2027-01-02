@@ -41,6 +41,9 @@ struct Settings {
   std::string tls_ca_file;
   bool ignore_tls_errors{};
   bool streaming{true};
+  std::string workspace;
+  bool workspace_files{};
+  int command_mode{}; // 0 disabled, 1 fixed diagnostics, 2 arbitrary commands with approval
   bool man_page{}, file_search{}, system_information{}, package_queries{}, web_search{};
   std::string search_provider{"brave"}, search_url, search_token;
 };
